@@ -1,0 +1,43 @@
+[build-system]
+requires = ["hatchling>=1.27"]
+build-backend = "hatchling.build"
+
+[project]
+name = "cdswap"
+dynamic = ["version"]
+description = "Share Claude Desktop Code sessions, archives and local routines across accounts, and switch the app's signed-in account."
+readme = "README.md"
+license = "GPL-3.0-or-later"
+license-files = ["LICENSE"]
+requires-python = ">=3.12"
+authors = [{ name = "Poyisis" }]
+keywords = ["claude", "claude-desktop", "claude-code", "accounts", "sync"]
+classifiers = [
+    "Development Status :: 4 - Beta",
+    "Environment :: Console",
+    "Intended Audience :: Developers",
+    "Operating System :: MacOS",
+    "Operating System :: Microsoft :: Windows",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Topic :: Utilities",
+]
+# The full-screen UI subclasses claude-swap's internal Textual widgets: pin the minor version.
+dependencies = ["claude-swap>=0.24.1,<0.25"]
+
+[project.urls]
+Homepage = "https://github.com/HPoyisis/cdswap"
+Issues = "https://github.com/HPoyisis/cdswap/issues"
+
+[project.scripts]
+cdswap = "cdswap.cli:main"
+
+[tool.hatch.version]
+path = "cdswap/__init__.py"
+
+[tool.hatch.build.targets.wheel]
+packages = ["cdswap"]
+
+[tool.hatch.build.targets.sdist]
+include = ["cdswap", "tests", "tools/probe_windows.py", "README.md", "README.zh-TW.md", "CLAUDE.md", "LICENSE"]

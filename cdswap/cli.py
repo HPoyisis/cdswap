@@ -1,0 +1,1210 @@
+"""cdswap: let several Claude Desktop accounts share the same Code sessions, archive and local routines, and switch the account the app is signed in to.
+
+Claude Desktop stores data per account:
+  ~/Library/Application Support/Claude/claude-code-sessions/<account>/<org>/
+    local_<id>.json        session index (conversation bodies live in ~/.claude/projects, shared by all accounts)
+    deleted_<id>           the app's own deletion marker (content = deletion time in ms)
+    archived-sessions.idx  archive list (consistent with each json's isArchived)
+    scheduled-tasks.json   local routine schedule
+Sidebar groups and new-session defaults live in the Local Storage of the app's embedded web page and can't be
+changed from outside (the config file is only a copy the app writes); cdswap only records the current account's
+groups as a template, and after a switch /cdswap-groups applies it through the app's own tools.
+Merging is three-way: remember how things looked after the last sync and only take copies that really changed since.
+Files are changed only while the app is closed, and every file touched is backed up first.
+"""
+import argparse
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import time
+
+from . import __version__
+
+WIN = sys.platform == 'win32'
+if WIN:
+    import msvcrt
+else:
+    import fcntl
+
+
+def _zh():
+    """Traditional Chinese when CDSWAP_LANG or the system locale is Chinese; English otherwise."""
+    v = (os.environ.get('CDSWAP_LANG') or os.environ.get('LC_ALL') or os.environ.get('LC_MESSAGES')
+         or os.environ.get('LANG') or '')
+    if not v and WIN:
+        try:
+            import ctypes
+            return ctypes.windll.kernel32.GetUserDefaultUILanguage() & 0x3FF == 0x04   # primary language: Chinese
+        except Exception:
+            return False
+    return v.lower().startswith('zh')
+
+
+ZH = _zh()
+
+
+def t(en, zh):
+    """Message in the current language (tests set ZH directly)."""
+    return zh if ZH else en
+
+APP_ID = 'com.anthropic.claudefordesktop'
+DEFAULT_STATE = os.path.expanduser('~/.local/state/cdswap')
+if WIN:   # 2026-10-20 Windows probe: Squirrel install (not MSIX); data lives in Roaming, the log being written lives in Local
+    _LOCAL = os.environ.get('LOCALAPPDATA') or os.path.expanduser(r'~\AppData\Local')
+    APP_EXE_DIR = os.path.join(_LOCAL, 'AnthropicClaude')   # the real app is app-<version>\claude.exe; the root claude.exe is a launcher stub
+    DEFAULT_ROOT = os.path.join(os.environ.get('APPDATA') or os.path.expanduser(r'~\AppData\Roaming'), 'Claude', 'claude-code-sessions')
+    APP_LOG = os.path.join(_LOCAL, 'Claude', 'logs', 'main.log')   # Roaming\Claude\logs also has one, but it hasn't been written since 2026-08
+    WIN_APP_ID = 'com.squirrel.AnthropicClaude.claude'   # Start menu AppID (fixed for Squirrel installs)
+    QUIT_HINT = t("click OK in the app's confirmation dialog; if there is none, right-click the Claude icon in the system tray "
+                  "(bottom-right of the taskbar) and choose Quit",
+                  '在 app 跳出的確認視窗按確定；沒有視窗的話，在工作列右下角系統匣的 Claude 圖示按右鍵選結束（Quit）')
+    IMPORT_HINT = t('the app menu Troubleshooting › Import Claude Code CLI Sessions…',
+                    'app 選單 Troubleshooting › Import Claude Code CLI Sessions…')
+else:
+    DEFAULT_ROOT = os.path.expanduser('~/Library/Application Support/Claude/claude-code-sessions')
+    APP_LOG = os.path.expanduser('~/Library/Logs/Claude/main.log')
+    QUIT_HINT = t('press Cmd+Q', '按 Cmd+Q')
+    IMPORT_HINT = t("the app's menu bar Troubleshooting › Import Claude Code CLI Sessions… (if you can't find it, "
+                    'type Import into the search box of the Help menu)',
+                    'app 選單列 Troubleshooting › Import Claude Code CLI Sessions…（找不到就在選單列「說明」的搜尋框打 Import）')
+
+
+def lock_nb(f):
+    """Non-blocking exclusive lock; raises OSError if another cdswap holds it."""
+    if WIN:
+        msvcrt.locking(f.fileno(), msvcrt.LK_NBLCK, 1)
+    else:
+        fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
+
+
+def importable_cli():
+    """Terminal sessions the app detected but hasn't imported into the sidebar: the last Probe in the app log
+    (minus any imports after it); 0 if the log can't be read."""
+    try:
+        with open(APP_LOG, 'rb') as f:
+            f.seek(max(0, f.seek(0, 2) - 2_000_000))
+            tail = f.read().decode('utf-8', 'ignore')
+    except OSError:
+        return 0
+    n = 0
+    for m in re.finditer(r'\[CCD-SessionRecovery\] (?:Probe: (\d+) importable|Recovery complete: recovered=(\d+))', tail):
+        n = int(m.group(1)) if m.group(1) else max(0, n - int(m.group(2)))
+    return n
+CONFIG = 'claude_desktop_config.json'   # one level above root
+UUID = re.compile(r'^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$')
+# Each account's own claude.ai connector settings: keep the target account's values when overwriting an existing copy
+ACCOUNT_LOCAL = ('remoteMcpServersConfig', 'enabledMcpTools')
+# User-controlled fields that don't follow conversation progress: take the copy changed since the last sync
+STATE_FIELDS = ('isArchived', 'isStarred', 'title')
+RUN_FIELDS = ('lastRunAt', 'lastScheduledFor')
+SCHED = 'scheduled-tasks.json'
+ARCH = 'archived-sessions.idx'
+TMP = '.cdswap-tmp-'
+STATE_VERSION = 2
+KEEP_BACKUPS = 10
+DISK_MARGIN = 300 * 1024 * 1024
+MISSING = object()
+
+
+class FormatError(Exception):
+    """An app file isn't in the expected format (the app may have been updated): always stop and write nothing."""
+
+
+def read_json(path):
+    with open(path, 'rb') as f:
+        raw = f.read()
+    return raw, json.loads(raw)
+
+
+def dumps(d, **kw):
+    return json.dumps(d, ensure_ascii=False, **kw).encode('utf-8', 'surrogatepass')
+
+
+def compact(d):
+    return dumps(d, separators=(',', ':'))
+
+
+def same(a, b):
+    return (a is MISSING) == (b is MISSING) and (a is MISSING or a == b)
+
+
+def merge3(base, vals):
+    """Three-way merge. base = value after the last sync; vals = each account's current value (MISSING = absent), in priority order.
+
+    Nobody changed it = base; dicts merge key by key recursively (different accounts changing different keys are all kept);
+    a value changed in several places takes the first one by priority.
+    """
+    changed = [v for v in vals if not same(v, base)]
+    if not changed:
+        return base
+    if isinstance(base, dict) and all(isinstance(v, dict) for v in vals):
+        keys = list(base)
+        for v in vals:
+            keys += [k for k in v if k not in keys]
+        out = {}
+        for k in keys:
+            r = merge3(base.get(k, MISSING), [v.get(k, MISSING) for v in vals])
+            if r is not MISSING:
+                out[k] = r
+        return out
+    return changed[0]
+
+
+def latest(vals):
+    """Compare only values of the same type (ISO strings or numbers); mixed types return None = keep the merged result."""
+    vals = [v for v in vals if v is not None]
+    if vals and (all(isinstance(v, str) for v in vals) or all(isinstance(v, (int, float)) for v in vals)):
+        return max(vals)
+    return None
+
+
+def discover(root, pinned):
+    """Return ({account: home org folder}, [skipped accounts], [warnings]).
+
+    Home org = the org under the account that holds local_*.json; once determined it is pinned in state and reused,
+    never re-derived from mtimes.
+    """
+    homes, skipped, warns, owner = {}, [], [], {}
+    mapped = app_org_map(root)
+    for acct in sorted(os.listdir(root)):
+        adir = os.path.join(root, acct)
+        if not (UUID.match(acct) and os.path.isdir(adir)):
+            continue
+        best = None
+        for org in os.listdir(adir):
+            odir = os.path.join(adir, org)
+            if not (UUID.match(org) and os.path.isdir(odir)):
+                continue
+            mts = [os.path.getmtime(os.path.join(odir, f)) for f in os.listdir(odir)
+                   if f.startswith('local_') and f.endswith('.json')]
+            if mts and (best is None or max(mts) > best[0]):
+                best = (max(mts), org)
+        cand = best[1] if best else None
+        if acct in pinned:
+            org = pinned[acct]
+            if not os.path.isdir(os.path.join(adir, org)):
+                raise FormatError(t(f'account {acct[:8]}: org {org[:8]} used last time is gone',
+                                    f'帳號 {acct[:8]} 上次用的 org {org[:8]} 不見了'))
+            if cand and cand != org:
+                warns.append(t(f'account {acct[:8]}: org {cand[:8]} also has recent sessions; still using {org[:8]} from last time'
+                               ' (if the app really switched orgs, delete "homes" from state.json and run again)',
+                               f'帳號 {acct[:8]} 的 org {cand[:8]} 最近也有 session，仍沿用上次的 {org[:8]}'
+                               '（若 app 真的換了 org：刪掉 state.json 的 homes 再跑）'))
+        elif cand:
+            org = cand
+        elif len(mapped.get(acct, [])) == 1 and os.path.isdir(os.path.join(adir, mapped[acct][0])):
+            org = mapped[acct][0]   # new account with no sessions yet: use the app's own "account/org" record
+        else:
+            skipped.append(acct)
+            continue
+        if org in owner:
+            raise FormatError(t(f'org {org[:8]} is the home org of both account {owner[org][:8]} and {acct[:8]}; cannot decide',
+                                f'org {org[:8]} 同時是帳號 {owner[org][:8]} 與 {acct[:8]} 的主 org，判定不了'))
+        owner[org] = acct
+        homes[acct] = os.path.join(adir, org)
+    return homes, skipped, warns
+
+
+def app_org_map(root):
+    """{account: [org]}: accounts that opened the Code tab leave an "account/org" key in claude_desktop_config.json (only key names are read)."""
+    try:
+        e = read_json(os.path.join(os.path.dirname(root), CONFIG))[1]['preferences']['epitaxyPrefs']['dframe-code-sections']
+    except (OSError, ValueError, KeyError, TypeError):
+        return {}
+    m = {}
+    for k in e if isinstance(e, dict) else ():
+        a, _, o = k.partition('/')
+        if UUID.match(a) and UUID.match(o):
+            m.setdefault(a, []).append(o)
+    return m
+
+
+def load_account(odir):
+    A = {'dir': odir, 'sessions': {}, 'tombs': {}, 'sched': None, 'arch': None, 'stale': []}
+    for f in os.listdir(odir):
+        p = os.path.join(odir, f)
+        if f.startswith(TMP):
+            A['stale'].append(p)   # temp file left by an interrupted run; removed on apply
+        elif f.startswith('local_') and f.endswith('.json'):
+            raw, d = read_json(p)
+            if not isinstance(d, dict) or d.get('sessionId') != f[:-5]:
+                raise FormatError(t(f'{p}: sessionId does not match the file name', f'{p}：sessionId 與檔名不符'))
+            st = os.stat(p)
+            A['sessions'][f[:-5]] = {'raw': raw, 'data': d, 'path': p, 'mtime_ns': st.st_mtime_ns, 'mode': st.st_mode & 0o777}
+        elif f.startswith('deleted_'):
+            if not UUID.match(f[len('deleted_'):]):
+                raise FormatError(t(f'{p}: unexpected deletion marker file name', f'{p}：刪除標記檔名不符'))
+            try:
+                with open(p) as fh:
+                    A['tombs']['local_' + f[len('deleted_'):]] = int(fh.read().strip())
+            except ValueError:
+                raise FormatError(t(f'{p}: deletion marker content is not a timestamp', f'{p}：刪除標記內容不是時間戳'))
+    sp = os.path.join(odir, SCHED)
+    if os.path.exists(sp):
+        _, d = read_json(sp)
+        if not (isinstance(d, dict) and isinstance(d.get('scheduledTasks'), list)
+                and all(isinstance(x, dict) and isinstance(x.get('id'), str) for x in d['scheduledTasks'])):
+            raise FormatError(t(f'{sp}: unexpected routine table format', f'{sp}：排程表格式不符'))
+        A['sched'] = {'data': d, 'mtime': os.path.getmtime(sp), 'mode': os.stat(sp).st_mode & 0o777}
+    ap = os.path.join(odir, ARCH)
+    if os.path.exists(ap):
+        _, d = read_json(ap)
+        if not (isinstance(d, dict) and d.get('v') == 1 and isinstance(d.get('archived'), list)):
+            raise FormatError(t(f'{ap}: unexpected archive list format', f'{ap}：封存清單格式不符'))
+        A['arch'] = {'data': d, 'mode': os.stat(ap).st_mode & 0o777}
+    return A
+
+
+def activity(c):
+    v = c['data'].get('lastActivityAt')
+    return v if isinstance(v, (int, float)) else 0
+
+
+def plan(root, state):
+    if state.get('version') != STATE_VERSION:
+        state = {}
+    prev = set(state.get('homes', {}))   # accounts in the last sync; a newly added account can't signal a deletion
+    homes, skipped, warns = discover(root, state.get('homes', {}))
+    accts = {a: load_account(d) for a, d in homes.items()}
+    writes, removes, conflicts, notes = [], [], [], []   # writes: (path, bytes, mode, mtime_ns or None)
+    count = {'new': 0, 'upd': 0, 'del': 0, 'arch': 0, 'sched': 0}
+    # The source of truth for pins is the app's web layer and it follows the account: after a switch the app pushes that
+    # account's old pins back into isStarred (seen in the 10-15 log), which looks exactly like a user change. So only trust
+    # pin changes from the account that has run /cdswap-groups since the switch (pins_ok).
+    pins_ok, pins_held = state.get('pins_ok'), {}
+    new_state = {'version': STATE_VERSION, 'homes': {a: os.path.basename(d) for a, d in homes.items()}, 'pins_ok': pins_ok}
+    for A in accts.values():
+        removes += A['stale']
+
+    # ── sessions ──
+    tomb = {}
+    for A in accts.values():
+        for sid, ts in A['tombs'].items():
+            tomb[sid] = max(ts, tomb.get(sid, 0))
+    sids = set(tomb)
+    for A in accts.values():
+        sids |= set(A['sessions'])
+    base_sess, sess_state = state.get('sessions', {}), {}
+    final = {a: {} for a in accts}   # each account's session data after apply; used to rebuild the archive list
+    for sid in sorted(sids):
+        copies = {a: A['sessions'][sid] for a, A in accts.items() if sid in A['sessions']}
+        if sid in tomb:
+            if copies and max(activity(c) for c in copies.values()) > tomb[sid]:
+                # new conversation after the deletion: leave it alone for the user to decide
+                conflicts.append((sid, max(copies.values(), key=activity)['data'].get('title') or ''))
+                for a, c in copies.items():
+                    final[a][sid] = c['data']
+                continue
+            for c in copies.values():
+                removes.append(c['path'])
+                count['del'] += 1
+            for A in accts.values():
+                if sid not in A['tombs']:
+                    writes.append((os.path.join(A['dir'], 'deleted_' + sid[len('local_'):]), str(tomb[sid]).encode(), 0o600, None))
+            continue
+
+        # conversation progress follows the copy with the latest activity (so an old copy can't overwrite newer progress)
+        _, w = max(copies.items(), key=lambda kv: (activity(kv[1]), kv[1]['mtime_ns'], kv[0]))
+        merged = dict(w['data'])
+        base = base_sess.get(sid)
+        held = set()   # accounts whose pin changes aren't trusted yet: keep their isStarred as is (it mirrors that account's app UI)
+        if base is not None:
+            for f in STATE_FIELDS:
+                chg = {a: c for a, c in copies.items() if c['data'].get(f) != base.get(f)}
+                if f == 'isStarred':
+                    held = {a for a in chg if a != pins_ok}
+                    chg = {a: c for a, c in chg.items() if a == pins_ok}
+                src = max(chg.values(), key=lambda c: c['mtime_ns'])['data'] if chg else base
+                if f in src:
+                    merged[f] = src[f]
+                else:
+                    merged.pop(f, None)
+        for a in held:
+            pins_held[a] = pins_held.get(a, 0) + 1
+        sess_state[sid] = {f: merged[f] for f in STATE_FIELDS if f in merged}
+        mtime = max(c['mtime_ns'] for c in copies.values())
+        for a, A in accts.items():
+            own = copies.get(a)
+            new = dict(merged)
+            if own is not None:
+                for k in ACCOUNT_LOCAL + (('isStarred',) if a in held else ()):
+                    if k in own['data']:
+                        new[k] = own['data'][k]
+                    else:
+                        new.pop(k, None)
+                if new == own['data']:
+                    final[a][sid] = own['data']
+                    continue
+                count['upd'] += 1
+            else:
+                count['new'] += 1
+            final[a][sid] = new
+            body = w['raw'] if new == w['data'] else compact(new)
+            writes.append((os.path.join(A['dir'], sid + '.json'), body, (own or w)['mode'], mtime))
+    new_state['sessions'] = sess_state
+    for a, n in pins_held.items():
+        notes.append(t(f"pins: account {a[:8]} hasn't run /cdswap-groups in the app since the switch, so its {n} pin change(s)"
+                       ' are not synced yet (most likely old pins the app brought back; they will be used once it has run)',
+                       f'釘選：帳號 {a[:8]} 切過來後還沒在 app 跑 /cdswap-groups，它的 {n} 個釘選變動先不同步'
+                       '（多半是 app 帶回的舊釘選；跑過之後再同步就會採用）'))
+
+    for a, A in accts.items():
+        want ={sid for sid, d in final[a].items() if d.get('isArchived')}
+        old = A['arch']['data']['archived'] if A['arch'] else []
+        new_list = [s for s in old if s in want or not str(s).startswith('local_')] + sorted(want - set(old))
+        if new_list == old:
+            continue
+        d = dict(A['arch']['data']) if A['arch'] else {'v': 1}
+        d['archived'] = new_list
+        writes.append((os.path.join(A['dir'], ARCH), compact(d), A['arch']['mode'] if A['arch'] else 0o600, None))
+        count['arch'] += 1
+
+    # ── local routines ──
+    sched_report = []
+    sch = {a: A['sched'] for a, A in accts.items() if A['sched']}
+    if sch:
+        order = sorted(sch, key=lambda a: (sch[a]['mtime'], a), reverse=True)   # newest → oldest = priority on conflict
+        tables = {a: {x['id']: x for x in sch[a]['data']['scheduledTasks']} for a in sch}
+        first = 'tasks' not in state
+        base_t = state.get('tasks', {})
+        vals = []
+        for a in order:
+            tb = dict(tables[a])
+            if base_t and not tb and a in prev:   # whole table emptied = app reset, not your deletion (partial deletions sync normally)
+                notes.append(t(f"account {a[:8]}'s routine table was emptied; treating it as an app reset and restoring it from the last sync",
+                               f'帳號 {a[:8]} 的 routine 表被清空，視為 app 重設，用上次同步的版本補回'))
+            if first or a not in prev or not tb:
+                for tid, task in base_t.items():
+                    tb.setdefault(tid, task)
+            vals.append(tb)
+        tasks = merge3(base_t, vals)   # per task, per field: B changes the cron and A only updates the run time; both are kept
+        for tid, task in tasks.items():
+            task = tasks[tid] = dict(task)
+            for k in RUN_FIELDS:
+                v = latest([tables[a][tid].get(k) for a in sch if tid in tables[a]])
+                if v is not None:
+                    task[k] = v   # run times take the latest, so switching accounts doesn't trigger a duplicate catch-up run
+        rest_base, rest_vals = state.get('sched_rest', MISSING), []
+        for a in order:
+            r = {k: v for k, v in sch[a]['data'].items() if k != 'scheduledTasks'}
+            if rest_base is not MISSING and (a not in prev or not tables[a]):
+                for k, v in rest_base.items():
+                    r.setdefault(k, v)
+            rest_vals.append(r)
+        rest = merge3(rest_base, rest_vals)
+        merged = {'scheduledTasks': list(tasks.values()), **rest}
+        new_state['tasks'], new_state['sched_rest'] = tasks, rest
+        for a, A in accts.items():
+            cur = A['sched']['data'] if A['sched'] else None
+            if cur == merged:
+                continue
+            before = list(tables.get(a, {}))
+            sched_report.append((a, [x for x in tasks if x not in before], [x for x in before if x not in tasks]))
+            writes.append((os.path.join(A['dir'], SCHED), dumps(merged, indent=2), A['sched']['mode'] if A['sched'] else 0o600, None))
+            count['sched'] += 1
+
+    # ── sidebar groups: only record a template, write no files (see capture_groups) ──
+    groups_note = capture_groups(root, homes, state, new_state)
+
+    return {'homes': homes, 'skipped': skipped, 'warns': warns, 'accts': accts, 'final': final, 'writes': writes,
+            'removes': removes, 'conflicts': conflicts, 'count': count, 'sched_report': sched_report,
+            'groups_note': groups_note, 'notes': notes, 'state': new_state}
+
+
+def capture_groups(root, homes, state, new_state):
+    """Record the signed-in account's sidebar groups as a template that /cdswap-groups applies to other accounts via the app's tools.
+
+    Groups really live in the Local Storage of the app's embedded web page; claude_desktop_config.json is only a copy the app
+    writes, and external edits are overwritten when the app starts (tested 2026-10-15). Only the signed-in account's copy is
+    fresh, so read only that one and never write any file.
+    """
+    new_state['groups'] = state.get('groups')
+    cur = current_account(root)
+    cp = os.path.join(os.path.dirname(root), CONFIG)
+    if cur not in homes or not os.path.exists(cp):
+        return t("can't tell which account is signed in; keeping the previous template", '看不出目前登入的帳號，分組範本沿用上次')
+    _, cfg = read_json(cp)
+    e = (cfg.get('preferences') or {}).get('epitaxyPrefs') if isinstance(cfg, dict) else None
+    sc = ((e or {}).get('dframe-group-scopes') or {}).get(f'{cur}/{os.path.basename(homes[cur])}')
+    if not (isinstance(sc, dict) and isinstance(sc.get('groups', []), list) and isinstance(sc.get('assignments', {}), dict)
+            and all(isinstance(g, dict) and 'id' in g and 'name' in g for g in sc.get('groups', []))):
+        return t(f'account {cur[:8]} has no groups right now; keeping the previous template', f'帳號 {cur[:8]} 目前沒有分組，範本沿用上次')
+    groups = [{'name': g['name'], 'sessions': [k.split(':', 1)[1] for k, gid in sc.get('assignments', {}).items()
+                                                if gid == g['id'] and k.startswith('code:')]} for g in sc['groups']]
+    if not groups:
+        return t(f'account {cur[:8]} has no groups right now; keeping the previous template', f'帳號 {cur[:8]} 目前沒有分組，範本沿用上次')
+    new_state['groups'] = {'from': cur, 'at': time.time(), 'groups': groups}
+    return t(f'saved {len(groups)} group(s) from {cur[:8]} as the template (after switching to another account, type /cdswap-groups in the app to apply them)',
+             f'記下 {cur[:8]} 的 {len(groups)} 個分組當範本（切到其他帳號後在 app 打 /cdswap-groups 套用）')
+
+
+def groups_for_current(root, state_dir):
+    """Group template → the version the signed-in account can apply (drops sessions this account lacks, archived ones,
+    and ones nested under a parent session)."""
+    tpl = load_state(state_dir).get('groups')
+    if not tpl:
+        raise SystemExit(t('No group template yet: first run cdswap sync or cdswap switch while signed in to an account that has groups.',
+                           '還沒有分組範本：先在有分組的帳號跑一次 cdswap sync 或 cdswap switch。'))
+    homes, _, _ = discover(root, load_state(state_dir).get('homes', {}))
+    cur = current_account(root)
+    if cur not in homes:
+        raise SystemExit(t("Can't tell which account Claude Desktop is signed in to.", '看不出 app 目前登入哪個帳號。'))
+    out = []
+    for g in tpl['groups']:
+        keep = []
+        for sid in g['sessions']:
+            p = os.path.join(homes[cur], sid + '.json')
+            if not os.path.exists(p):
+                continue
+            d = read_json(p)[1]
+            if not d.get('isArchived') and not d.get('forkedFromSessionId'):   # archived ones aren't shown; child sessions follow their parent
+                keep.append(sid)
+        out.append({'name': g['name'], 'sessions': keep})
+    # pin template = the merged isStarred from the last sync; unpin_candidates = pinned in this account now but not in the
+    # template (most likely old pins the app brought back)
+    base = load_state(state_dir).get('sessions', {})
+    pinned, extra, now = [], [], []   # now = pinned in this account's files right now (recorded before grouping, which unpins them)
+    for f in sorted(os.listdir(homes[cur])):
+        if not (f.startswith('local_') and f.endswith('.json')):
+            continue
+        d = read_json(os.path.join(homes[cur], f))[1]
+        if d.get('isArchived'):
+            continue
+        sid = f[:-5]
+        if d.get('isStarred'):
+            now.append(sid)
+        if base.get(sid, {}).get('isStarred'):
+            pinned.append(sid)
+        elif d.get('isStarred'):
+            extra.append({'session': sid, 'title': d.get('title') or ''})
+    return {'source': tpl['from'], 'captured_at': tpl['at'], 'account': cur, 'groups': out,
+            'pinned': pinned, 'pinned_now': now, 'unpin_candidates': extra}
+
+
+# ── Switching the app's signed-in account: quit the app, then rotate login snapshots (only moves encrypted files; never decrypts or prints them) ──
+LOGIN_KEYS = ('oauth:tokenCache', 'oauth:tokenCacheV2', 'lastKnownAccountUuid', 'bootSidebarPlaceholder',
+              'bootSideSessions')   # keys in config.json; bootSideSessions is probably the sidebar session cache used at startup (first seen in Windows app 3.1623, 2026-10-20)
+# On Windows the Cookies live under Network\ (newer Chromium layout), encrypted with the DPAPI key in Local State; Local State is shared per machine and user, so it isn't swapped
+LOGIN_FILES = ('cowork-enabled-cli-ops.json',) + ((os.path.join('Network', 'Cookies'), os.path.join('Network', 'Cookies-journal'))
+                                                  if WIN else ('Cookies', 'Cookies-journal'))
+LOGIN_DIRS = ('IndexedDB',)   # claude.ai web cache; Local Storage is shared by all accounts (it holds every account's groups), so it isn't swapped
+
+
+def login_dir(state_dir, acct):
+    return os.path.join(state_dir, 'logins', acct)
+
+
+def has_login(state_dir, acct):
+    return os.path.isfile(os.path.join(login_dir(state_dir, acct), 'config-keys.json'))
+
+
+def save_login(app_dir, state_dir, acct):
+    _, ops = read_json(os.path.join(app_dir, 'cowork-enabled-cli-ops.json'))
+    if ops.get('ownerAccountId') != acct:
+        raise FormatError(t(f'the app is signed in to {str(ops.get("ownerAccountId"))[:8]}, not {acct[:8]}; not saving a login snapshot',
+                            f'目前登入的是 {str(ops.get("ownerAccountId"))[:8]}，不是 {acct[:8]}，不存登入快照'))
+    _, cfg = read_json(os.path.join(app_dir, 'config.json'))
+    if not isinstance(cfg, dict) or not isinstance(cfg.get('oauth:tokenCacheV2'), str):
+        raise FormatError(t('no login cache found in config.json (the app may have been updated)', 'config.json 找不到登入快取（app 可能改版）'))
+    if cfg.get('lastKnownAccountUuid') != acct:   # the two account records disagree = unknown state; never save someone else's login as this account's
+        raise FormatError(t(f'config.json records {str(cfg.get("lastKnownAccountUuid"))[:8]}, not {acct[:8]}; not saving a login snapshot',
+                            f'config.json 記的是 {str(cfg.get("lastKnownAccountUuid"))[:8]}、不是 {acct[:8]}，不存登入快照'))
+    final = login_dir(state_dir, acct)
+    part = final + '.partial'
+    shutil.rmtree(part, ignore_errors=True)
+    os.makedirs(part, mode=0o700)
+    atomic_write(os.path.join(part, 'config-keys.json'), dumps({k: cfg[k] for k in LOGIN_KEYS if k in cfg}), 0o600)
+    for f in LOGIN_FILES:
+        if os.path.exists(os.path.join(app_dir, f)):
+            os.makedirs(os.path.dirname(os.path.join(part, f)), exist_ok=True)   # Windows: Network\Cookies
+            shutil.copy2(os.path.join(app_dir, f), os.path.join(part, f))
+    for d in LOGIN_DIRS:
+        if os.path.isdir(os.path.join(app_dir, d)):
+            shutil.copytree(os.path.join(app_dir, d), os.path.join(part, d))
+    shutil.rmtree(final, ignore_errors=True)
+    os.rename(part, final)
+
+
+def restore_login(app_dir, state_dir, acct):
+    src = login_dir(state_dir, acct)
+    _, keys = read_json(os.path.join(src, 'config-keys.json'))
+    cp = os.path.join(app_dir, 'config.json')
+    _, cfg = read_json(cp)
+    for k in LOGIN_KEYS:
+        if k in keys:
+            cfg[k] = keys[k]   # existing keys are replaced in place
+        else:
+            cfg.pop(k, None)
+    atomic_write(cp, dumps(cfg, indent='\t'), os.stat(cp).st_mode & 0o777)
+    for f in LOGIN_FILES:
+        s, d = os.path.join(src, f), os.path.join(app_dir, f)
+        if os.path.exists(s):
+            os.makedirs(os.path.dirname(d), exist_ok=True)
+            shutil.copy2(s, d + TMP)
+            replace(d + TMP, d)
+        elif os.path.exists(d):
+            os.remove(d)
+    for dn in LOGIN_DIRS:
+        s, d = os.path.join(src, dn), os.path.join(app_dir, dn)
+        if os.path.isdir(s):
+            shutil.rmtree(d, ignore_errors=True)
+            shutil.copytree(s, d)
+
+
+def logout_app(app_dir):
+    """When the target account has no snapshot yet: sign the app out (the current account's snapshot is already saved),
+    so it reopens on the sign-in screen."""
+    cp = os.path.join(app_dir, 'config.json')
+    _, cfg = read_json(cp)
+    for k in LOGIN_KEYS:
+        cfg.pop(k, None)
+    atomic_write(cp, dumps(cfg, indent='\t'), os.stat(cp).st_mode & 0o777)
+    for f in LOGIN_FILES:
+        if f != 'cowork-enabled-cli-ops.json' and os.path.exists(os.path.join(app_dir, f)):   # the app updates the ops file itself on sign-in
+            os.remove(os.path.join(app_dir, f))
+    for dn in LOGIN_DIRS:
+        shutil.rmtree(os.path.join(app_dir, dn), ignore_errors=True)
+
+
+def resolve_target(root, state_dir, ref):
+    """cswap number, email, or the start of an account UUID → account UUID."""
+    homes, _, _ = discover(root, load_state(state_dir).get('homes', {}))
+    cs = cswap_accounts()
+    for a, d in homes.items():
+        n, email = cs.get(os.path.basename(d), (None, ''))
+        if ref in (str(n), email) or (len(ref) >= 6 and a.startswith(ref)):
+            return a, n, email
+    raise SystemExit(t(f'Account "{ref}" not found. Run cdswap list to see the numbers.', f'找不到帳號「{ref}」。用 cdswap list 看編號。'))
+
+
+def report(p):
+    c = p['count']
+    print(t('Accounts (by session count):', '帳號（以 session 數排序）：'))
+    for a in sorted(p['accts'], key=lambda a: -len(p['accts'][a]['sessions'])):
+        print(t(f"  {a[:8]}  {len(p['accts'][a]['sessions'])} sessions → {len(p['final'][a])} after sync",
+                f"  {a[:8]}  {len(p['accts'][a]['sessions'])} 筆 → 同步後 {len(p['final'][a])} 筆"))
+    for a in p['skipped']:
+        print(t(f"  {a[:8]}  skipped: this account has no sessions yet, so its org can't be determined (open a session in that account first, then run again)",
+                f'  {a[:8]}  略過：這個帳號還沒有任何 session，判定不了它用哪個 org（先在該帳號開一個 session 再跑）'))
+    for w in p['warns'] + p['notes']:
+        print(f'  ⚠️ {w}')
+    print(t(f"Sessions: {c['new']} added, {c['upd']} updated, {c['del']} removed per deletion markers; archive list updated in {c['arch']} account(s)",
+            f"session：新增 {c['new']}、更新 {c['upd']}、照刪除標記移除 {c['del']}；封存清單更新 {c['arch']} 個帳號"))
+    for sid, title in p['conflicts']:
+        print(t(f'  ⚠️ Not handled: {sid[6:14]} "{title[:40]}" has new messages after it was deleted in another account; decide yourself whether to delete it',
+                f'  ⚠️ 未處理：{sid[6:14]}「{title[:40]}」在某帳號被刪除後又有新對話，請自己決定要不要刪'))
+    for a, add, rm in p['sched_report']:
+        print(t(f'routine {a[:8]}: ', f'routine {a[:8]}：') + t('; ', '、').join(filter(None, [
+            (t('added ', '加入 ') + ', '.join(add)) if add else '', (t('removed ', '移除 ') + ', '.join(rm)) if rm else '',
+            t('updated settings or run times', '更新設定或執行時間') if not add and not rm else ''])))
+    print(t(f"Sidebar groups: {p['groups_note']}", f"側邊欄分組：{p['groups_note']}"))
+    print_importable()
+
+
+def print_importable():
+    n = importable_cli()
+    if n:
+        print(t(f'Terminal sessions: the app found {n} not yet in the sidebar; import them via {IMPORT_HINT}, and the next sync copies them to the other accounts',
+                f'終端機對話：app 偵測到 {n} 個還沒進側邊欄；到 {IMPORT_HINT}匯入，下次同步會補到其他帳號'))
+
+
+def backups(state_dir):
+    bd = os.path.join(state_dir, 'backups')
+    if not os.path.isdir(bd):
+        return []
+    return sorted(b for b in os.listdir(bd) if os.path.isfile(os.path.join(bd, b, 'manifest.json')))
+
+
+def apply(root, state_dir, writes, removes, new_state):
+    base = os.path.dirname(root)
+    removes = [x for x in removes if os.path.exists(x)]
+    need = sum(len(b) for _, b, _, _ in writes)
+    need += sum(os.path.getsize(x) for x, _, _, _ in writes if os.path.exists(x))
+    need += sum(os.path.getsize(x) for x in removes)
+    free = shutil.disk_usage(root).free
+    if free < need + DISK_MARGIN:
+        raise SystemExit(t(f'Not enough disk space: need about {need >> 20} MB plus a {DISK_MARGIN >> 20} MB margin, only {free >> 20} MB free. No files were written.',
+                           f'磁碟空間不夠：需要約 {need >> 20} MB 外加 {DISK_MARGIN >> 20} MB 餘裕，只剩 {free >> 20} MB。沒有寫入任何檔。'))
+
+    bd = os.path.join(state_dir, 'backups')
+    os.makedirs(bd, mode=0o700, exist_ok=True)
+    bid = time.strftime('%Y%m%d-%H%M%S')
+    while os.path.exists(os.path.join(bd, bid)) or os.path.exists(os.path.join(bd, bid + '.partial')):
+        bid += 'x'
+    part = os.path.join(bd, bid + '.partial')
+    os.makedirs(part, mode=0o700)
+    sp = os.path.join(state_dir, 'state.json')
+    man = {'base': base, 'created': [], 'saved': [], 'state': read_json(sp)[1] if os.path.exists(sp) else None}
+
+    def save(path):
+        rel = os.path.relpath(path, base)
+        dst = os.path.join(part, 'files', rel)
+        os.makedirs(os.path.dirname(dst), exist_ok=True)
+        shutil.copy2(path, dst)
+        man['saved'].append(rel)
+
+    for path, _, _, _ in writes:
+        if os.path.exists(path):
+            save(path)
+        else:
+            man['created'].append(os.path.relpath(path, base))
+    for path in removes:
+        save(path)
+    atomic_write(os.path.join(part, 'manifest.json'), dumps(man, indent=1), 0o600)
+    os.rename(part, os.path.join(bd, bid))   # touch app files only after the backup is fully on disk
+
+    for path, body, mode, mtime_ns in writes:
+        atomic_write(path, body, mode, mtime_ns)
+    for path in removes:
+        os.remove(path)
+    atomic_write(sp, dumps(dict(new_state, synced_at=time.time())), 0o600)
+
+    for b in backups(state_dir)[:-KEEP_BACKUPS]:
+        shutil.rmtree(os.path.join(bd, b))
+    return bid
+
+
+def atomic_write(path, body, mode, mtime_ns=None):
+    tmp = os.path.join(os.path.dirname(path), TMP + os.path.basename(path))
+    with open(tmp, 'wb') as f:
+        f.write(body)
+        f.flush()
+        os.fsync(f.fileno())
+    os.chmod(tmp, mode)
+    if mtime_ns:
+        os.utime(tmp, ns=(mtime_ns, mtime_ns))
+    replace(tmp, path)
+
+
+def replace(src, dst):
+    """os.replace; on Windows, antivirus and indexing services briefly hold freshly written files open, so retry after a short wait when denied."""
+    for i in range(10):
+        try:
+            return os.replace(src, dst)
+        except PermissionError:
+            if not WIN or i == 9:
+                raise
+            time.sleep(0.2)
+
+
+def restore_plan(root, state_dir, bid):
+    """Turn a backup into writes/removes for apply(), so a restore is itself backed up and can be undone."""
+    bs = backups(state_dir)
+    if not bs:
+        raise SystemExit(t('No backups.', '沒有任何備份。'))
+    bid = bid or bs[-1]
+    if bid not in bs:
+        raise SystemExit(t(f'Backup {bid} not found. Available: ', f'找不到備份 {bid}。可用：') + ', '.join(bs))
+    bdir = os.path.join(state_dir, 'backups', bid)
+    _, man = read_json(os.path.join(bdir, 'manifest.json'))
+    base = os.path.dirname(root)
+    if os.path.realpath(man['base']) != os.path.realpath(base):
+        raise SystemExit(t(f"Backup {bid} belongs to a different location: {man['base']}", f"備份 {bid} 屬於另一個位置：{man['base']}"))
+    writes = []
+    for rel in man['saved']:
+        src = os.path.join(bdir, 'files', rel)
+        st = os.stat(src)
+        with open(src, 'rb') as f:
+            writes.append((os.path.join(base, rel), f.read(), st.st_mode & 0o777, st.st_mtime_ns))
+    removes = [os.path.join(base, rel) for rel in man['created'] if os.path.exists(os.path.join(base, rel))]
+    return bid, writes, removes, man['state'] or {}, len(bs) - 1 - bs.index(bid)
+
+
+def win_app_procs():
+    """Windows: claude.exe processes under the app's install folder [(pid, parent pid)]; the terminal claude.exe lives elsewhere and doesn't count.
+    crashpad (the crash reporter) doesn't count either: it can linger after the app exits and would make us wait for nothing.
+    Command lines are matched inside PowerShell only and never returned."""
+    d = (APP_EXE_DIR + os.sep).replace("'", "''")
+    cmd = ("Get-CimInstance Win32_Process -Filter 'Name=''claude.exe''' | Where-Object { $_.ExecutablePath -and "
+           f"$_.ExecutablePath.StartsWith('{d}', [StringComparison]::OrdinalIgnoreCase) -and "
+           "$_.CommandLine -notlike '*--type=crashpad-handler*' } | ForEach-Object { [string]$_.ProcessId + ' ' + $_.ParentProcessId }")   # no double quotes: Windows rewrites them when building the command line
+    r = subprocess.run(['powershell', '-NoProfile', '-NonInteractive', '-Command', cmd],
+                       capture_output=True, text=True, errors='replace', timeout=60)
+    if r.returncode != 0:
+        raise RuntimeError(t(f"can't tell whether Claude Desktop is running (PowerShell: {(r.stderr or r.stdout).strip()[:120]})",
+                             f'判斷不了 Claude app 有沒有在執行（PowerShell：{(r.stderr or r.stdout).strip()[:120]}）'))
+    return [(int(a), int(b)) for a, b in (ln.split() for ln in r.stdout.splitlines() if len(ln.split()) == 2)
+            if a.isdigit() and b.isdigit()]
+
+
+def win_main_pids(procs):
+    """The main process is the one whose parent isn't an app process (all the others are renderer/gpu/utility processes it started)."""
+    pids = {p for p, _ in procs}
+    return [p for p, pp in procs if pp not in pids]
+
+
+def app_running():
+    if WIN:
+        return bool(win_app_procs())
+    r = subprocess.run(['osascript', '-e', f'application id "{APP_ID}" is running'], capture_output=True, text=True)
+    out = r.stdout.strip()
+    if r.returncode != 0 or out not in ('true', 'false'):
+        raise RuntimeError(t(f"can't tell whether Claude Desktop is running (osascript: {(r.stderr or out).strip()[:120]})",
+                             f'判斷不了 Claude app 有沒有在執行（osascript：{(r.stderr or out).strip()[:120]}）'))
+    return out == 'true'
+
+
+def open_app():
+    if WIN:
+        subprocess.run(['explorer.exe', f'shell:AppsFolder\\{WIN_APP_ID}'])   # Start menu AppID; opened in 0.5 s on real hardware (2026-10-20)
+    else:
+        subprocess.run(['open', '-b', APP_ID])
+
+
+def quit_app(timeout=60):
+    if WIN:   # normal close signal to the main process only (no /F). Tested 2026-10-20: with no session running everything exits within 1 s; with a session running it hadn't exited after 20 s (probably a confirmation dialog)
+        subprocess.run(['taskkill'] + [a for p in win_main_pids(win_app_procs()) for a in ('/PID', str(p))], capture_output=True)
+    else:
+        subprocess.run(['osascript', '-e', f'tell application id "{APP_ID}" to quit'], capture_output=True)
+    end = time.time() + timeout   # time-based: on Windows each process check spawns PowerShell, which alone takes almost a second
+    while time.time() < end:
+        if not app_running():
+            time.sleep(2)   # let the app finish writing its shutdown files
+            return True
+        time.sleep(0.5)
+    return False
+
+
+def confirm(msg):
+    try:
+        return input(msg + ' [y/N] ').strip().lower() in ('y', 'yes')
+    except EOFError:
+        return False
+
+
+def save_state(state_dir, new_state):
+    atomic_write(os.path.join(state_dir, 'state.json'), dumps(dict(new_state, synced_at=time.time())), 0o600)
+
+
+def load_state(state_dir):
+    sp = os.path.join(state_dir, 'state.json')
+    return read_json(sp)[1] if os.path.exists(sp) else {}
+
+
+HELP = t("""usage: cdswap <command> [args] [options]
+
+Multi-account sync for Claude Desktop (account numbers match cswap)
+
+Commands:
+  cdswap                           full-screen UI (same look as cswap; outside an interactive terminal it runs cdswap list)
+  cdswap tui                       same as above, always opens the full-screen UI
+  cdswap help                      show this help
+  cdswap list                      list app accounts: cswap number, email, session count, signed-in account
+  cdswap status                    the account the app is signed in to
+  cdswap switch <number|email>     switch the app's signed-in account (quit app → save current login → sync → restore target login → reopen)
+  cdswap add                       save the login of the app's current account (like cswap add; afterwards you can switch to it directly)
+  cdswap add --new                 add a new account: save the current one, sign out locally, the app reopens on the sign-in screen
+                                   (no need to sign out in the app)
+  cdswap sync                      sync sessions, archive and routines, and save the current account's sidebar groups as the template
+  cdswap sync --dry-run            preview only; works while the app is open
+  cdswap groups [--json]           the group template (the version for the current account; /cdswap-groups in the app uses it)
+  cdswap link-cli [on|off]         when switching the app, also switch the terminal's cswap to the same account (default off)
+  cdswap restore [backup-id]       undo a sync (default: the latest; a restore can itself be undone)
+  cdswap backups                   list backups
+  cdswap install-command           install the /cdswap-groups command into Claude Code
+  cdswap --version                 show the version
+
+Options:
+  -y, --yes                        don't ask, just do it
+  --no-app                         don't quit/reopen the app for you (the app must already be closed)
+
+Run switch/sync/restore yourself in a terminal (macOS Terminal or Windows PowerShell); don't ask Claude to run them
+(quitting the app interrupts Claude too).
+Sidebar groups live inside the app and cdswap can't change them; after switching, type /cdswap-groups in any session in the app to apply them.
+The first switch to each account needs one manual sign-in; after that you can switch directly.
+The language follows the system locale; force it with CDSWAP_LANG=en or CDSWAP_LANG=zh-TW.""",
+         """usage: cdswap <command> [args] [options]
+
+Claude 桌面 app 多帳號同步（帳號編號跟 cswap 一致）
+
+Commands:
+  cdswap                           全螢幕介面（跟 cswap 同一套外觀；不是互動終端機時＝cdswap list）
+  cdswap tui                       同上，明確開啟全螢幕介面
+  cdswap help                      顯示這份說明
+  cdswap list                      列出 app 帳號：cswap 編號、email、session 數、目前登入
+  cdswap status                    目前 app 登入的帳號
+  cdswap switch <編號|email>       切換 app 登入的帳號（關 app → 存目前登入 → 同步 → 換上目標登入 → 重開）
+  cdswap add                       存下 app 目前登入帳號的登入（像 cswap add；之後可直接 switch 過來）
+  cdswap add --new                 加新帳號：存好目前的、在本機登出，app 重開停在登入畫面（不用在 app 按登出）
+  cdswap sync                      同步 session／封存／routine，並記下目前帳號的側邊欄分組當範本
+  cdswap sync --dry-run            只預覽，app 開著也可以
+  cdswap groups [--json]           分組範本（套用到目前帳號的版本；app 裡打 /cdswap-groups 會用它）
+  cdswap link-cli [on|off]         切 app 時終端機 cswap 也跟著切到同一個帳號（預設 off）
+  cdswap restore [備份編號]        退回某次同步（預設最近一次；還原本身也能再撤銷）
+  cdswap backups                   列出備份
+  cdswap install-command           把 /cdswap-groups 指令安裝到 Claude Code
+  cdswap --version                 顯示版本
+
+Options:
+  -y, --yes                        不問直接做
+  --no-app                         不幫你關／開 app（app 必須已經關閉）
+
+請在終端機（macOS 的「終端機」或 Windows 的 PowerShell）執行 switch／sync／restore；不要叫 Claude 代跑（關 app 會連它一起中斷）。
+側邊欄分組存在 app 內部，cdswap 改不到；切換帳號後在 app 任一 session 打 /cdswap-groups 套用。
+每個帳號第一次 switch 過去時要手動登入一次，之後就能直接切。
+語言跟隨系統語系；可用 CDSWAP_LANG=en 或 CDSWAP_LANG=zh-TW 強制指定。""")
+
+
+CSWAP = 'cswap'
+
+
+def settings(state_dir):
+    p = os.path.join(state_dir, 'settings.json')
+    return read_json(p)[1] if os.path.exists(p) else {}
+
+
+def set_setting(state_dir, key, value):
+    os.makedirs(state_dir, mode=0o700, exist_ok=True)
+    atomic_write(os.path.join(state_dir, 'settings.json'), dumps(dict(settings(state_dir), **{key: value})), 0o600)
+
+
+def link_cli(state_dir, n):
+    """With link-cli on, also switch the terminal's cswap to the same number; a failure only warns, since the app has already switched."""
+    if not settings(state_dir).get('link_cli'):
+        return
+    if n is None:
+        print(t('▸ Terminal not switched: this account has no cswap number (it will follow once you cswap add it in the terminal)',
+                '▸ 終端機沒跟著切：這個帳號在 cswap 沒有編號（在終端機 cswap add 它之後就會跟）'), flush=True)
+        return
+    print(t(f'▸ Switching the terminal to {n} as well (cswap switch {n})…', f'▸ 終端機也切到 {n}（cswap switch {n}）…'), flush=True)
+    try:
+        r = subprocess.run([CSWAP, 'switch', str(n)], capture_output=True, text=True, errors='replace', timeout=120, stdin=subprocess.DEVNULL)
+        out, ok = (r.stdout + r.stderr).strip(), r.returncode == 0
+    except (OSError, subprocess.TimeoutExpired) as e:
+        out, ok = str(e), False
+    for line in out.splitlines()[-3:]:
+        print(f'  {line}', flush=True)
+    if not ok:
+        print(t(f"  ⚠️ The terminal didn't switch (the app already did); run this in a terminal yourself: cswap switch {n}",
+                f'  ⚠️ 終端機沒切成功（app 已經切好了）；請自己在終端機跑：cswap switch {n}'), flush=True)
+
+
+def launch_tui(args):
+    """Full-screen UI built on cswap's Textual components (claude-swap is a dependency); returns only if they fail to load."""
+    try:
+        from . import tui
+    except ImportError as e:   # a claude-swap upgrade changed its internals
+        print(t(f'Full-screen UI unavailable ({e}); showing the text list instead.',
+                f'全螢幕介面載入失敗（{e}），改用文字模式。'), file=sys.stderr)
+        return
+    sys.exit(tui.main(['--root', args.root, '--state', args.state]))
+
+
+def install_command():
+    """Copy /cdswap-groups into Claude Code's user commands (honours CLAUDE_CONFIG_DIR)."""
+    base = os.environ.get('CLAUDE_CONFIG_DIR') or os.path.join(os.path.expanduser('~'), '.claude')
+    dst = os.path.join(base, 'commands', 'cdswap-groups.md')
+    os.makedirs(os.path.dirname(dst), exist_ok=True)
+    shutil.copyfile(os.path.join(os.path.dirname(os.path.abspath(__file__)), 'commands', 'cdswap-groups.md'), dst)
+    print(t(f'Installed /cdswap-groups: {dst}', f'已安裝 /cdswap-groups：{dst}'))
+    return 0
+
+
+def cswap_accounts():
+    """{org UUID: (cswap number, email)}; empty if cswap isn't installed or fails (only the numbers are missing then)."""
+    try:
+        r = subprocess.run([CSWAP, 'list', '--json'], capture_output=True, text=True, errors='replace', timeout=60)
+        return {a['organizationUuid']: (a['number'], a.get('email', '')) for a in json.loads(r.stdout)['accounts']
+                if a.get('organizationUuid')}
+    except (OSError, ValueError, KeyError, TypeError, subprocess.TimeoutExpired):
+        return {}
+
+
+def current_account(root):
+    """UUID of the account the app is signed in to (the app's own ownerAccountId; no credentials)."""
+    try:
+        return read_json(os.path.join(os.path.dirname(root), 'cowork-enabled-cli-ops.json'))[1].get('ownerAccountId')
+    except (OSError, ValueError, AttributeError):
+        return None
+
+
+def accounts_table(root, state_dir, only_current=False):
+    homes, skipped, _ = discover(root, load_state(state_dir).get('homes', {}))
+    cs, cur = cswap_accounts(), current_account(root)
+    rows = []
+    for a in list(homes) + skipped:
+        n, email = cs.get(os.path.basename(homes[a]), (None, '')) if a in homes else (None, '')
+        count = sum(1 for f in os.listdir(homes[a]) if f.startswith('local_') and f.endswith('.json')) if a in homes else 0
+        rows.append((n if n is not None else 99, f"  {n if n is not None else '-'}: {email or t('(no matching cswap account)', '（cswap 沒有對應帳號）')}  "
+                     f"{a[:8]}  {count} sessions" + ('  (current)' if a == cur else '') + ('  [saved]' if has_login(state_dir, a) else '')
+                     + (t('  (no sessions yet; sync skips it)', '  （還沒有 session，同步會略過）') if a in skipped else ''), a))
+    rows.sort()
+    if only_current:
+        rows = [r for r in rows if r[2] == cur]
+        if not rows:
+            print(t("Can't tell which account Claude Desktop is signed in to.", '看不出 app 目前登入哪個帳號。'))
+            return 1
+    print('App accounts:')
+    for _, line, _ in rows:
+        print(line)
+    print_importable()
+    return 0
+
+
+def main(argv=None):
+    ap = argparse.ArgumentParser(prog='cdswap', add_help=False)
+    ap.add_argument('command', nargs='?', choices=['help', 'tui', 'list', 'status', 'switch', 'add', 'sync', 'groups', 'link-cli', 'restore', 'backups',
+                                                     'install-command'])
+    ap.add_argument('backup_id', nargs='?')   # backup id for restore; target account for switch
+    ap.add_argument('-h', '--help', action='store_true')
+    ap.add_argument('--version', action='store_true')
+    ap.add_argument('--dry-run', action='store_true')
+    ap.add_argument('--json', action='store_true')
+    ap.add_argument('--new', action='store_true')
+    ap.add_argument('--applied', action='store_true')
+    ap.add_argument('-y', '--yes', action='store_true')
+    ap.add_argument('--no-app', action='store_true')
+    ap.add_argument('--root', default=DEFAULT_ROOT)
+    ap.add_argument('--state', default=DEFAULT_STATE)
+    args = ap.parse_args(argv)
+    if WIN:   # piped output (e.g. /cdswap-groups reading --json) would use the ANSI code page and crash on CJK or symbols
+        for stream in (sys.stdout, sys.stderr):
+            if hasattr(stream, 'reconfigure') and not stream.isatty():
+                stream.reconfigure(encoding='utf-8', errors='replace')
+    if args.help or args.command == 'help':
+        print(HELP)
+        return 0
+    if args.version:
+        print(f'cdswap {__version__}')
+        return 0
+    if args.command == 'install-command':
+        return install_command()
+    root = os.path.abspath(args.root)
+    if args.command != 'link-cli' and not os.path.isdir(root):   # Claude Desktop missing or its Code tab never opened
+        print(t(f"Claude Desktop's Code session folder was not found: {root}\nInstall Claude Desktop and open its Code tab once, then try again.",
+                f'找不到 Claude 桌面 app 的 Code session 資料夾：{root}\n請先安裝 Claude 桌面 app 並打開過一次 Code 分頁，再試一次。'),
+              file=sys.stderr)
+        return 2
+    if args.command in (None, 'tui'):
+        if args.command == 'tui' or (sys.stdin.isatty() and sys.stdout.isatty() and not os.environ.get('CLAUDECODE')):
+            launch_tui(args)   # exits when the UI ran
+        args.command = 'list'
+    real = os.path.realpath(root) == os.path.realpath(DEFAULT_ROOT)
+    os.makedirs(args.state, mode=0o700, exist_ok=True)
+    if args.command in ('list', 'status'):
+        try:
+            return accounts_table(root, args.state, only_current=args.command == 'status')
+        except FormatError as e:
+            print(t(f'Stopped: {e}', f'停手：{e}'), file=sys.stderr)
+            return 2
+    if args.command == 'groups' and args.applied:   # /cdswap-groups reports back after applying pins: from now on this account's pin changes are trusted
+        cur = current_account(root)
+        with open(os.path.join(args.state, 'lock'), 'w') as lk:
+            try:
+                lock_nb(lk)
+            except OSError:
+                raise SystemExit(t('Another cdswap is running; try again when it finishes.', '另一個 cdswap 正在跑，等它結束再試。'))
+            st = load_state(args.state)
+            if not cur or not st:
+                raise SystemExit(t("Can't tell which account Claude Desktop is signed in to, or nothing has been synced yet.",
+                                   '看不出 app 目前登入哪個帳號，或還沒同步過。'))
+            st['pins_ok'] = cur
+            atomic_write(os.path.join(args.state, 'state.json'), dumps(st), 0o600)
+        print(t(f"Recorded: account {cur[:8]}'s pins now match the template; from now on its pin changes sync to the other accounts.",
+                f'已記下：帳號 {cur[:8]} 的釘選已對齊範本，之後它的釘選變動會同步到其他帳號。'))
+        return 0
+    if args.command == 'groups':
+        g = groups_for_current(root, args.state)
+        if args.json:
+            print(json.dumps(g, ensure_ascii=False))
+        else:
+            print(t(f"Group template from {g['source'][:8]} ({time.strftime('%m-%d %H:%M', time.localtime(g['captured_at']))}), "
+                    f"for the current account {g['account'][:8]}:",
+                    f"分組範本來自 {g['source'][:8]}（{time.strftime('%m-%d %H:%M', time.localtime(g['captured_at']))}），"
+                    f"套用到目前帳號 {g['account'][:8]}："))
+            for x in g['groups']:
+                print(f"  {x['name']}  {len(x['sessions'])} sessions")
+            print(t(f"Pin template: {len(g['pinned'])}; extra pins in this account: {len(g['unpin_candidates'])}",
+                    f"釘選範本 {len(g['pinned'])} 個；這個帳號多釘的 {len(g['unpin_candidates'])} 個"))
+        return 0
+    if args.command == 'link-cli':
+        if args.backup_id not in (None, 'on', 'off'):
+            raise SystemExit(t('Usage: cdswap link-cli [on|off]', '用法：cdswap link-cli [on|off]'))
+        if args.backup_id:
+            set_setting(args.state, 'link_cli', args.backup_id == 'on')
+        on = settings(args.state).get('link_cli', False)
+        print(t(f"link-cli: {'on' if on else 'off'} (", f"link-cli：{'on' if on else 'off'}（")
+              + (t('cdswap switch also switches the terminal cswap to the same account', 'cdswap switch 切 app 時，終端機 cswap 也切到同一個帳號') if on
+                 else t('only the app switches; run cdswap link-cli on to have the terminal follow', '只切 app；要終端機跟著切就跑 cdswap link-cli on'))
+              + t(')', '）'))
+        return 0
+    lock = open(os.path.join(args.state, 'lock'), 'w')
+    try:
+        lock_nb(lock)
+    except OSError:
+        print(t('Another cdswap is running.', '另一個 cdswap 正在跑。'), file=sys.stderr)
+        return 1
+
+    if args.command == 'backups':
+        for b in backups(args.state):
+            print(b)
+        return 0
+
+    writing = args.command in ('restore', 'switch', 'add') or not args.dry_run
+    if writing and real and os.environ.get('CLAUDECODE'):
+        print(t("Run this directly in a terminal, don't ask Claude to run it: quitting the app would interrupt this command too."
+                ' (--dry-run previews are fine)',
+                '請在終端機直接執行，不要叫 Claude 代跑：關閉 app 會把這個指令一起中斷。'
+                '（--dry-run 預覽不受限）'), file=sys.stderr)
+        return 3
+    closed = False
+    try:
+        close_app = writing and real and app_running()
+        if close_app and args.no_app:
+            print(t(f'Claude Desktop is still open. Quit it first ({QUIT_HINT}), or drop --no-app to let cdswap quit it.',
+                    f'Claude app 還開著。請先關閉（{QUIT_HINT}），或拿掉 --no-app 讓工具代關。'), file=sys.stderr)
+            return 3
+
+        if args.command == 'restore':
+            bid, writes, removes, st, later = restore_plan(root, args.state, args.backup_id)
+            msg = t(f'Restore backup {bid}: put back {len(writes)} original file(s) and delete {len(removes)} file(s) created by that sync',
+                    f'還原備份 {bid}：放回 {len(writes)} 個原檔、刪掉 {len(removes)} 個那次同步新建的檔')
+            if later:
+                msg += t(f' (note: {later} later sync(s) exist; their changes will be rolled back too)',
+                         f'（注意：它之後還有 {later} 次同步，那些變更也會一起退回）')
+            msg += (t('. The current state is backed up first, so this can be undone', '。還原前會先備份現狀，可以再撤銷')
+                    + (t('; Claude Desktop will be quit first', '；會先關閉 Claude app') if close_app else '') + t('. Continue?', '。確定？'))
+            if not args.yes and not confirm(msg):
+                return 1
+            if close_app:
+                closed = True
+                if not do_quit():
+                    return 3
+            nb = apply(root, args.state, writes, removes, st)
+            print(t(f'Restored backup {bid}. To undo this restore, run: cdswap restore {nb}', f'已還原備份 {bid}。要撤銷這次還原就跑：cdswap restore {nb}'))
+            return 0
+
+        if args.command == 'add':   # like cswap add: save the current login (quit the app first so database files aren't saved mid-write)
+            cur = current_account(root)
+            msg = (t(f'Save the login of the current account {str(cur)[:8]}, sign the app out locally, and reopen it on the sign-in screen so you can sign in to a new account?',
+                     f'存好目前帳號 {str(cur)[:8]} 的登入、把 app 在本機登出，重開後停在登入畫面讓你登入新帳號？') if args.new
+                   else t(f'Save a login snapshot of the account the app is signed in to ({str(cur)[:8]})?',
+                          f'存下 app 目前登入帳號 {str(cur)[:8]} 的登入快照？'))
+            if not args.yes and not confirm(msg + (t(' The app will be quit first (running sessions will be interrupted) and reopened when done.',
+                                                     '會先關閉 app（執行中的 session 會中斷），完成後自動重開。') if close_app else '')):
+                return 1
+            if close_app:
+                closed = True
+                if not do_quit():
+                    return 3
+            app_dir, cur = os.path.dirname(root), current_account(root)
+            _, cfg = read_json(os.path.join(app_dir, 'config.json'))
+            if args.new and not cfg.get('oauth:tokenCacheV2'):
+                print(t('▸ No account is signed in to the app; nothing to save', '▸ app 目前沒有登入的帳號，不用存'), flush=True)
+            else:
+                save_login(app_dir, args.state, cur)
+                print(t(f'▸ Saved the login snapshot of {cur[:8]}; you can now cdswap switch to it directly',
+                        f'▸ 已存下 {cur[:8]} 的登入快照，之後可以直接 cdswap switch 切過來'), flush=True)
+            if args.new:
+                logout_app(app_dir)   # local sign-out: bypasses the app's Sign out, so the login isn't revoked on the server
+                print(t('▸ Signed out locally. When the app reopens, sign in to the new account and open its Code tab once; '
+                        'it is saved automatically when you switch away (or run cdswap add). Also cswap add it in the terminal so the numbers match',
+                        '▸ 已在本機登出。app 重開後請登入新帳號，並在那個帳號開一次 Code 分頁；'
+                        '之後從它切走時會自動存下（也可以 cdswap add）。終端機也 cswap add 它，編號就會一致'), flush=True)
+            return 0
+
+        if args.command == 'switch':
+            if not args.backup_id:
+                raise SystemExit(t('Which account? For example: cdswap switch 2', '要切到哪個帳號？例如：cdswap switch 2'))
+            target, n, email = resolve_target(root, args.state, args.backup_id)
+            app_dir, cur = os.path.dirname(root), current_account(root)
+            if target == cur:
+                print(t(f'The app is already on {n}: {email}; nothing to switch.', f'app 目前就是 {n}: {email}，不用切。'))
+                link_cli(args.state, n)
+                return 0
+            known = has_login(args.state, target)
+            if not args.yes and not confirm(
+                    t(f'Switch Claude Desktop to {n}: {email}?', f'切換 Claude app 到 {n}: {email}？')
+                    + (t(' The app will be quit first (running sessions will be interrupted) and reopened when done.',
+                         '會先關閉 app（執行中的 session 會中斷），完成後自動重開。') if close_app else '')
+                    + ('' if known else t('\n(This account has no login snapshot yet: the app will reopen on the sign-in screen; after one sign-in you can switch directly)',
+                                          '\n（這個帳號還沒有登入快照：app 重開後會停在登入畫面，登入一次之後就能直接切）'))):
+                return 1
+            if close_app:
+                closed = True
+                if not do_quit():
+                    return 3
+            cur = current_account(root)
+            print(t(f'▸ Saving the login of the current account {str(cur)[:8]}…', f'▸ 存下目前帳號 {str(cur)[:8]} 的登入…'), flush=True)
+            save_login(app_dir, args.state, cur)
+            print(t('▸ Syncing sessions, archive, routines…', '▸ 同步 session、封存、routine…'), flush=True)
+            p = plan(root, load_state(args.state))
+            p['state']['pins_ok'] = None   # the target account's app brings back its own old pins: don't trust its pin changes until /cdswap-groups has run
+            report(p)
+            if p['writes'] or p['removes']:
+                bid = apply(root, args.state, p['writes'], p['removes'], p['state'])
+                print(t(f'▸ Written (backup id {bid})', f'▸ 寫入（備份編號 {bid}）'), flush=True)
+            else:
+                save_state(args.state, p['state'])
+            if known:
+                print(t(f'▸ Restoring the login of {n}: {email}…', f'▸ 換上 {n}: {email} 的登入…'), flush=True)
+                restore_login(app_dir, args.state, target)
+            else:
+                print(t(f'▸ {n}: {email} has no login snapshot yet: signing the app out first; it will reopen on the sign-in screen, '
+                        'so sign in to this account once (after that you can switch directly)',
+                        f'▸ {n}: {email} 還沒有登入快照：先把 app 登出，重開後會停在登入畫面，請登入這個帳號一次（之後就能直接切）'), flush=True)
+                logout_app(app_dir)
+            link_cli(args.state, n)
+            print(t('Switch complete. Type /cdswap-groups in any session in the app to apply the sidebar groups.',
+                    '切換完成。到 app 任一 session 打 /cdswap-groups 套用側邊欄分組。'), flush=True)
+            return 0
+
+        p = plan(root, load_state(args.state))
+        report(p)
+        if args.dry_run:
+            print(t('(Preview only; no files were written)', '（預覽模式，沒有寫入任何檔）'))
+            return 0
+        if not p['writes'] and not p['removes']:
+            save_state(args.state, p['state'])   # still update the group template
+            print(t('All accounts are already in sync; nothing to do.', '所有帳號已經一致，不用動。'))
+            return 0
+        if not args.yes and not confirm(t('Sync now?', '確定要同步？')
+                                        + (t(' Claude Desktop will be quit first (running sessions will be interrupted) and reopened after the sync.',
+                                             '會先關閉 Claude app（執行中的 session 會中斷），同步完自動重開。') if close_app else '')):
+            return 1
+        if close_app:
+            closed = True
+            if not do_quit():
+                return 3
+            p = plan(root, load_state(args.state))   # the app may have written files while quitting: plan again
+            print(t('— App closed; results after rescanning —', '— app 已關閉，重新掃描後的結果 —'))
+            report(p)
+        bid = apply(root, args.state, p['writes'], p['removes'], p['state'])
+        print(t(f'Done. Backup id {bid} (to undo, run: cdswap restore {bid})', f'完成。備份編號 {bid}（要退回就跑：cdswap restore {bid}）'))
+        return 0
+    except FormatError as e:
+        print(t(f'Stopped: {e}\nNo files were written. The app may have been updated; its new format must be checked before this tool is updated.',
+                f'停手：{e}\n沒有寫入任何檔。app 可能改版了，要先確認新格式再更新本工具。'), file=sys.stderr)
+        return 2
+    except RuntimeError as e:
+        print(t(f'Stopped: {e}\nNo files were written.', f'停手：{e}\n沒有寫入任何檔。'), file=sys.stderr)
+        return 3
+    finally:
+        if closed:
+            try:
+                if not app_running():
+                    open_app()
+                    print(t('Reopened Claude Desktop.', '已重新開啟 Claude app。'))
+            except RuntimeError:
+                open_app()
+
+
+def do_quit():
+    wait = 300 if WIN else 60
+    print(t('Quitting Claude Desktop…', '正在關閉 Claude app…')
+          + (t(f" (the app won't quit by itself while a session is running: {QUIT_HINT}; waiting up to {wait // 60} min)",
+               f'（有 session 在跑時 app 不會自己結束：請{QUIT_HINT}；最多等 {wait // 60} 分鐘）') if WIN else ''), flush=True)
+    if quit_app(wait):
+        return True
+    print(t(f"The app didn't quit within {wait} s (a confirmation dialog may be open). No files were written. "
+            f'Quit it manually ({QUIT_HINT}), then run the same command again with --no-app',
+            f'app 沒有在 {wait} 秒內關閉（可能跳出確認視窗）。沒有寫入任何檔。'
+            f'請手動{QUIT_HINT}，確定結束後再執行同一個指令加 --no-app'), file=sys.stderr)
+    return False
+
+
+if __name__ == '__main__':
+    sys.exit(main())
