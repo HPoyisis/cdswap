@@ -157,7 +157,7 @@ An account that had no sessions at the last sync cannot express deletions. Routi
 - Before writing, every file that will be overwritten or deleted is copied to `~/.local/state/cdswap/backups/<id>/` (`0700`). App files are touched only after the backup is complete. The latest 10 backups are kept.
 - Every file is written via temp file + fsync + rename. Temp files left by an interrupted run are cleaned up next time.
 - If any file format does not match expectations (for example after an app update), cdswap stops and writes nothing (exit 2). If it cannot tell whether the app is running, it also stops (exit 3).
-- Each account's home org is remembered after it is first determined.
+- Each account's home org is remembered after it is first determined. Several accounts in the same organization (for example members of one Team) are supported; each is matched to its cswap number by account, not by organization.
 - Free disk space is checked before writing.
 - Refuses switch, sync, restore and add against real data when run from inside Claude Code.
 - A lock prevents two cdswap processes from running at once.

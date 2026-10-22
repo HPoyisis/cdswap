@@ -10,6 +10,7 @@ import os
 import sys
 import tempfile
 import time
+from dataclasses import replace
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from cdswap import tui as T  # noqa: E402
@@ -66,6 +67,8 @@ async def scenario():
     with open(T.cdswap.APP_LOG, 'w', encoding='utf-8') as f:
         f.write('2026-10-15 12:00:43 [info] [CCD-SessionRecovery] Probe: 1 importable CLI transcript(s)\n')
     app = T.CdswapApp(ClaudeAccountSwitcher(), root=root, state_dir=state)
+    ids = {'1': {'email': 'a@example.com', 'uuid': A}, '2': {'email': 'b@example.com', 'uuid': B}}
+    app.switcher.account_identity = lambda n: ids[str(n)]   # cswap's stored account UUIDs, without reading the real cswap data
     snap = snapshot()
     app._raw_take = lambda **kw: snap   # fake cswap snapshot, still passed through cdswap's app-account adapter
     async with app.run_test(size=(100, 34)) as pilot:
@@ -130,6 +133,13 @@ async def scenario():
         assert '還沒有登入快照' in out and T.cdswap.has_login(state, A), out
         await pilot.press('enter')
         await wait(pilot, lambda: 'saved' in next(l for l in app.screen.query_one(T.AppAccountsPanel).render().plain.splitlines() if 'a@example.com' in l), 'A is marked saved')
+
+    # same Team org: both cswap accounts carry the same org UUID; each must still map to its own app account
+    app.app_accounts = ({A: (os.path.join(root, A, OA), 1), B: (os.path.join(root, B, OA), 1)}, A)
+    team = tuple(replace(a, org_uuid=OA) for a in snap.accounts)
+    assert app.app_account_of(team) == {'1': A, '2': B}, app.app_account_of(team)
+    ids['2'] = {'email': 'someone-else@example.com', 'uuid': B}
+    assert app.app_account_of(team) == {'1': A}, 'a slot whose email differs is not trusted, and the shared org must not guess'
     print('cdswap UI self-test: all passed')
 
 

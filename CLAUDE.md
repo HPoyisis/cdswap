@@ -58,7 +58,7 @@ The same code branches on `WIN` (based on a hardware probe, 2026-10-20; the full
 ## Domain vocabulary
 
 - **CCS**: the app's `claude-code-sessions` directory (`~/Library/Application Support/Claude/claude-code-sessions`; Windows `%APPDATA%\Claude\claude-code-sessions`). Layout `<account>/<org>/`.
-- **Home org**: the org directory under an account that holds its `local_*.json` files. Determined once and remembered in `state.json` `homes`; config keys are `account/org`.
+- **Home org**: the org directory under an account that holds its `local_*.json` files. Determined once and remembered in `state.json` `homes`; config keys are `account/org`. Several accounts may share one home org (members of the same Team/Enterprise org), so never key anything by org alone.
 - **sid**: `local_<uuid>`, both the file stem and the JSON `sessionId`. Deletion markers are `deleted_<uuid>`. `forkedFromSessionId` = nested under a parent session (moves with the parent in the sidebar).
 - **Winning copy**: when one sid exists in several accounts, the copy with the largest `lastActivityAt`; it decides conversation-progress fields only. `STATE_FIELDS` (`isArchived`, `isStarred`, `title`) take the copy changed since the last sync.
 - **ACCOUNT_LOCAL**: per-account connector fields (`remoteMcpServersConfig`, `enabledMcpTools`); the target account keeps its own values when a copy is overwritten.
@@ -66,7 +66,7 @@ The same code branches on `WIN` (based on a hardware probe, 2026-10-20; the full
 - **Group template**: `state.json` `groups`, captured on every switch/sync from the currently signed-in account (only that account's config copy is fresh), stored as group names plus session lists.
 - **pins_ok**: the account whose `isStarred` changes are trusted (see Iron rules).
 - **Login snapshot**: `~/.local/state/cdswap/logins/<account>/` (`config-keys.json` + login files + `IndexedDB`).
-- **cswap mapping**: `cswap list --json` `organizationUuid` ↔ home org; gives the account number and email. Without cswap, accounts have no number and are switched by UUID prefix (≥ 6 characters).
+- **cswap mapping** (`cswap_accounts()` + `cswap_of()`): `cswap list --json` gives number, email and org but no account UUID, so the UUID comes from cswap's own `sequence.json` (`CSWAP_SEQ`; trusted only when the slot's email matches). An app account matches the cswap account with its UUID; failing that, its home org, only when that org is one-to-one on both sides. Without cswap, accounts have no number and are switched by UUID prefix (≥ 6 characters).
 - **CLI import**: the app's native Troubleshooting › Import Claude Code CLI Sessions… (main-process `scanRecoverableCliSessions` / `recoverCliSessions`; adopted entries carry `adoptedFromOtherSurface: true` and `indexedAt`). cdswap only reads `APP_LOG`: the last `Probe: N importable` minus any later `Recovery complete: recovered=R`.
 - **link-cli**: `settings.json` `link_cli` (default false). When on, `switch` finishes with `cswap switch <number>` (numeric argument, no prompt; failure only prints a notice).
 

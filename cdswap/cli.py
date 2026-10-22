@@ -165,9 +165,10 @@ def discover(root, pinned):
     """Return ({account: home org folder}, [skipped accounts], [warnings]).
 
     Home org = the org under the account that holds local_*.json; once determined it is pinned in state and reused,
-    never re-derived from mtimes.
+    never re-derived from mtimes. Several accounts may share one home org (members of the same Team/Enterprise org):
+    each still has its own <account>/<org> folder.
     """
-    homes, skipped, warns, owner = {}, [], [], {}
+    homes, skipped, warns = {}, [], []
     mapped = app_org_map(root)
     for acct in sorted(os.listdir(root)):
         adir = os.path.join(root, acct)
@@ -200,10 +201,6 @@ def discover(root, pinned):
         else:
             skipped.append(acct)
             continue
-        if org in owner:
-            raise FormatError(t(f'org {org[:8]} is the home org of both account {owner[org][:8]} and {acct[:8]}; cannot decide',
-                                f'org {org[:8]} 同時是帳號 {owner[org][:8]} 與 {acct[:8]} 的主 org，判定不了'))
-        owner[org] = acct
         homes[acct] = os.path.join(adir, org)
     return homes, skipped, warns
 
@@ -573,8 +570,8 @@ def resolve_target(root, state_dir, ref):
     """cswap number, email, or the start of an account UUID → account UUID."""
     homes, _, _ = discover(root, load_state(state_dir).get('homes', {}))
     cs = cswap_accounts()
-    for a, d in homes.items():
-        n, email = cs.get(os.path.basename(d), (None, ''))
+    for a in homes:
+        n, email = cswap_of(cs, a, homes)
         if ref in (str(n), email) or (len(ref) >= 6 and a.startswith(ref)):
             return a, n, email
     raise SystemExit(t(f'Account "{ref}" not found. Run cdswap list to see the numbers.', f'找不到帳號「{ref}」。用 cdswap list 看編號。'))
@@ -849,6 +846,7 @@ Options:
 
 
 CSWAP = 'cswap'
+CSWAP_SEQ = os.path.join(os.path.expanduser('~'), '.claude-swap-backup', 'sequence.json')   # cswap's account list on macOS/Windows
 
 
 def settings(state_dir):
@@ -904,13 +902,39 @@ def install_command():
 
 
 def cswap_accounts():
-    """{org UUID: (cswap number, email)}; empty if cswap isn't installed or fails (only the numbers are missing then)."""
+    """[(cswap number, email, account UUID, org UUID)]; empty if cswap isn't installed or fails (only the numbers are missing then).
+
+    `cswap list --json` has no account UUID, so it is read from cswap's own account list (email, UUID and org only, no
+    credentials); '' when that is unreadable or the slot's email doesn't match.
+    """
     try:
         r = subprocess.run([CSWAP, 'list', '--json'], capture_output=True, text=True, errors='replace', timeout=60)
-        return {a['organizationUuid']: (a['number'], a.get('email', '')) for a in json.loads(r.stdout)['accounts']
-                if a.get('organizationUuid')}
+        accts = json.loads(r.stdout)['accounts']
     except (OSError, ValueError, KeyError, TypeError, subprocess.TimeoutExpired):
-        return {}
+        return []
+    try:
+        seq = read_json(CSWAP_SEQ)[1]['accounts']
+    except (OSError, ValueError, KeyError, TypeError):
+        seq = {}
+    out = []
+    for a in accts:
+        s = (seq if isinstance(seq, dict) else {}).get(str(a.get('number')))
+        u = s.get('uuid') if isinstance(s, dict) and s.get('email') == a.get('email') else ''
+        out.append((a.get('number'), a.get('email', ''), (u or '').strip(), a.get('organizationUuid') or ''))
+    return out
+
+
+def cswap_of(cs, acct, homes):
+    """(cswap number, email) of an app account. Matched by account UUID; otherwise by home org, but only when that org
+    belongs to exactly one app account and one unclaimed cswap account (members of a Team org share the org UUID)."""
+    for n, email, u, _ in cs:
+        if u == acct:
+            return n, email
+    org = os.path.basename(homes[acct])
+    hits = [(n, email) for n, email, u, o in cs if o == org and u not in homes]
+    if len(hits) == 1 and sum(os.path.basename(d) == org for d in homes.values()) == 1:
+        return hits[0]
+    return None, ''
 
 
 def current_account(root):
@@ -926,7 +950,7 @@ def accounts_table(root, state_dir, only_current=False):
     cs, cur = cswap_accounts(), current_account(root)
     rows = []
     for a in list(homes) + skipped:
-        n, email = cs.get(os.path.basename(homes[a]), (None, '')) if a in homes else (None, '')
+        n, email = cswap_of(cs, a, homes) if a in homes else (None, '')
         count = sum(1 for f in os.listdir(homes[a]) if f.startswith('local_') and f.endswith('.json')) if a in homes else 0
         rows.append((n if n is not None else 99, f"  {n if n is not None else '-'}: {email or t('(no matching cswap account)', '（cswap 沒有對應帳號）')}  "
                      f"{a[:8]}  {count} sessions" + ('  (current)' if a == cur else '') + ('  [saved]' if has_login(state_dir, a) else '')

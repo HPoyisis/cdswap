@@ -220,7 +220,7 @@ class CdswapApp(CswapApp):
     def __init__(self, switcher, *, root, state_dir, detected=None):
         super().__init__(switcher, start='dashboard', detected=detected)
         self.root, self.state_dir = root, state_dir
-        self.app_accounts = ({}, None)   # ({org UUID: (account UUID, session count)}, account the app is signed in to)
+        self.app_accounts = ({}, None)   # ({account UUID: (home org dir, session count)}, account the app is signed in to)
         self.status_line = 'checking sync status…'
         self.plan = None
         # Make cswap's snapshot follow the app's account: active = the account the app is signed in to, label gets the session count (tests swap _raw_take)
@@ -237,8 +237,10 @@ class CdswapApp(CswapApp):
             except RuntimeError:
                 pass
         accs, active = [], None
+        owner = self.app_account_of(snap.accounts)
         for acc in snap.accounts:
-            acct, n = counts.get(acc.org_uuid, (None, None))
+            acct = owner.get(acc.number)
+            n = counts[acct][1] if acct else None
             on = acct is not None and acct == current
             active = acc.number if on else active
             tag = f'{acc.display_tag} · {n} sessions' if n is not None else f'{acc.display_tag} · no sessions yet'
@@ -246,6 +248,24 @@ class CdswapApp(CswapApp):
                 tag += ' · saved'   # like cswap's managed accounts: login saved, can be switched to directly
             accs.append(replace(acc, is_active=on, org_name=tag))
         return replace(snap, accounts=tuple(accs), active_number=active)
+
+    def app_account_of(self, accounts):
+        """{cswap number: app account UUID}, matched the same way as `cdswap list` (by account UUID, or a one-to-one org)."""
+        homes = {a: d for a, (d, _) in self.app_accounts[0].items()}
+        cs = []
+        for acc in accounts:
+            try:
+                ident = self.switcher.account_identity(acc.number)
+                u = ident['uuid'] if ident.get('email') == acc.email else ''
+            except Exception:
+                u = ''
+            cs.append((acc.number, acc.email, u, acc.org_uuid))
+        out = {}
+        for a in homes:
+            n, _ = cdswap.cswap_of(cs, a, homes)
+            if n is not None:
+                out[n] = a
+        return out
 
     def push_screen(self, screen, *args, **kwargs):
         if type(screen) is DashboardScreen:   # swap the screens cswap pushes for cdswap's versions
@@ -265,7 +285,7 @@ class CdswapApp(CswapApp):
     def _scan(self):
         try:
             homes, _, _ = cdswap.discover(self.root, cdswap.load_state(self.state_dir).get('homes', {}))
-            counts = {os.path.basename(d): (a, sum(1 for f in os.listdir(d) if f.startswith('local_') and f.endswith('.json')))
+            counts = {a: (d, sum(1 for f in os.listdir(d) if f.startswith('local_') and f.endswith('.json')))
                       for a, d in homes.items()}
             full = cdswap.plan(self.root, cdswap.load_state(self.state_dir))
             # Keep only the summary the screen needs: the full plan carries the raw content of every session file (hundreds of MB) and must not stay resident
@@ -341,7 +361,7 @@ class CdswapApp(CswapApp):
     def _confirm_switch(self, number):
         snap = self.snapshot
         acc = next((a for a in (snap.accounts if snap else ()) if a.number == number), None)
-        acct = self.app_accounts[0].get(acc.org_uuid, (None,))[0] if acc else None
+        acct = self.app_account_of(snap.accounts).get(number) if acc else None
         if acct is None:
             self.notify('This account has no Claude Desktop sessions yet — log into it in the app once', severity='warning')
             return
@@ -360,9 +380,9 @@ class CdswapApp(CswapApp):
         pass
 
     def confirm_add(self):
-        counts, current = self.app_accounts
-        snap = self.snapshot
-        acc = next((a for a in (snap.accounts if snap else ()) if counts.get(a.org_uuid, (None,))[0] == current), None)
+        current, snap = self.app_accounts[1], self.snapshot
+        owner = self.app_account_of(snap.accounts) if snap else {}
+        acc = next((a for a in (snap.accounts if snap else ()) if owner.get(a.number) == current), None)
         who = f'{acc.number}: {acc.email}' if acc else str(current)[:8]
         self.push_screen(
             ConfirmModal(escape(f'Save the current Claude Desktop login ({who}) so you can switch back to it directly?\n\n{QUIT_NOTE}'),

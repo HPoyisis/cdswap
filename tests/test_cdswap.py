@@ -81,6 +81,18 @@ def tasks(root, acct):
     return {t['id']: t for t in get(root, acct, 'scheduled-tasks.json')['scheduledTasks']}
 
 
+def fake_exe(p, code):
+    """Write a fake command (Python body); returns the path to run (Windows can't run a shebang script: wrap it in a .cmd)."""
+    with open(p, 'w', encoding='utf-8') as f:
+        f.write(f'#!{sys.executable}\n{code}')
+    os.chmod(p, 0o755)
+    if os.name == 'nt':
+        with open(p + '.cmd', 'w', encoding='utf-8') as f:
+            f.write(f'@"{sys.executable}" "{p}" %*\n')
+        p += '.cmd'
+    return p
+
+
 def main():
     tmp = tempfile.mkdtemp(prefix='cas-test-')
     cas.APP_LOG = os.path.join(tmp, 'main.log')   # never read the real app log
@@ -248,17 +260,12 @@ def main():
     assert rc == 0 and login_state()[:2] == (uid(E), 'tc2-E'), out
 
     # ── link-cli: switching the app also switches the terminal cswap to the same number; off by default, a cswap failure only warns (never calls the real cswap) ──
-    log, fake = os.path.join(tmp, 'cswap.log'), os.path.join(tmp, 'cswap')
-    with open(fake, 'w', encoding='utf-8') as f:   # fake cswap: logs its arguments, fails for account 9
-        f.write(f'#!{sys.executable}\nimport sys\nopen({log!r}, "a").write(" ".join(sys.argv[1:]) + "\\n")\n'
-                'sys.exit(1) if sys.argv[2] == "9" else print("Switched to Account-" + sys.argv[2])\n')
-    os.chmod(fake, 0o755)
-    if os.name == 'nt':   # Windows can't run a shebang script: wrap it in a .cmd
-        with open(fake + '.cmd', 'w', encoding='utf-8') as f:
-            f.write(f'@"{sys.executable}" "{fake}" %*\n')
-        fake += '.cmd'
+    log = os.path.join(tmp, 'cswap.log')
+    fake = fake_exe(os.path.join(tmp, 'cswap'),   # fake cswap: logs its arguments, fails for account 9
+                    f'import sys\nopen({log!r}, "a").write(" ".join(sys.argv[1:]) + "\\n")\n'
+                    'sys.exit(1) if sys.argv[2] == "9" else print("Switched to Account-" + sys.argv[2])\n')
     real_cs, cas.CSWAP = cas.cswap_accounts, fake
-    cas.cswap_accounts = lambda: {org(A): (1, 'a@x'), org(E): (9, 'e@x')}
+    cas.cswap_accounts = lambda: [(1, 'a@x', uid(A), org(A)), (9, 'e@x', uid(E), org(E))]
     assert run(root, state, 'switch', '1')[0] == 0 and not os.path.exists(log), 'off by default: leave the terminal alone'
     assert run(root, state, 'link-cli', 'on')[0] == 0 and cas.settings(state)['link_cli'] is True
     rc, out = run(root, state, 'switch', '9')
@@ -343,6 +350,36 @@ def main():
     assert snap(app) == before, 'after restore everything must be byte-identical to before the sync'
     assert run(root, state, 'restore')[0] == 0
     assert snap(app) == after, 'a restore can itself be undone'
+
+    # ── same Team org: two accounts share one org UUID (each still has its own <account>/<org> folder) ──
+    F1, F2 = 'f1f1f1f1', 'f2f2f2f2'
+    troot, tstate = os.path.join(tmp, 'team', 'Claude', 'claude-code-sessions'), os.path.join(tmp, 'team', 'state')
+    assert org(F1) == org(F2)
+    session(troot, F1, '11111111', t0, title='F1 only', lastActivityAt=100)
+    session(troot, F2, '22222222', t0, title='F2 only', lastActivityAt=100)
+    rc, out = run(troot, tstate)
+    assert rc == 0 and get(troot, F2, J['11111111'])['title'] == 'F1 only' and get(troot, F1, J['22222222'])['title'] == 'F2 only', out
+    homes = cas.discover(troot, {})[0]
+    cs = [(1, 'f1@x', uid(F1), org(F1)), (2, 'f2@x', uid(F2), org(F2))]
+    assert [cas.cswap_of(cs, uid(x), homes) for x in (F1, F2)] == [(1, 'f1@x'), (2, 'f2@x')], 'same org: matched by account UUID'
+    assert cas.cswap_of([(n, e, '', o) for n, e, _, o in cs], uid(F1), homes) == (None, ''), 'same org, no stored UUID: no number rather than a wrong one'
+    assert cas.cswap_of([(1, 'f1@x', '', org(F1))], uid(F1), {uid(F1): homes[uid(F1)]}) == (1, 'f1@x'), 'one-to-one org still matches without a UUID'
+    listing = json.dumps({'accounts': [{'number': n, 'email': e, 'organizationUuid': o} for n, e, _, o in cs]})
+    seq = {'accounts': {'1': {'email': 'f1@x', 'uuid': uid(F1)}, '2': {'email': 'someone-else@x', 'uuid': uid(F2)}}}
+    real_seq, cas.CSWAP_SEQ = cas.CSWAP_SEQ, os.path.join(tmp, 'team', 'sequence.json')
+    cas.CSWAP = fake_exe(os.path.join(tmp, 'team', 'cswap'), f'print({listing!r})\n')
+    try:
+        with open(cas.CSWAP_SEQ, 'w', encoding='utf-8') as f:
+            json.dump(seq, f)
+        assert cas.cswap_accounts() == [(1, 'f1@x', uid(F1), org(F1)), (2, 'f2@x', '', org(F2))], 'UUID only from the slot with the same email'
+        seq['accounts']['2']['email'] = 'f2@x'
+        with open(cas.CSWAP_SEQ, 'w', encoding='utf-8') as f:
+            json.dump(seq, f)
+        assert cas.resolve_target(troot, tstate, '2')[0] == uid(F2), 'cdswap switch 2 must pick the second account of the shared org'
+        rc, out = run(troot, tstate, 'list')
+        assert rc == 0 and '1: f1@x  f1f1f1f1' in out and '2: f2@x  f2f2f2f2' in out, out
+    finally:
+        cas.CSWAP, cas.CSWAP_SEQ = 'cswap', real_seq
 
     # ── missing app: friendly message, exit 2, and nothing created ──
     gone, err = os.path.join(tmp, 'no-app', 'claude-code-sessions'), io.StringIO()
