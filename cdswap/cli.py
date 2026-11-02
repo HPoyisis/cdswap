@@ -964,6 +964,10 @@ def accounts_table(root, state_dir, only_current=False):
     print('App accounts:')
     for _, line, _ in rows:
         print(line)
+    if not shutil.which(CSWAP):
+        print(t("cswap isn't on PATH, so accounts have no numbers. Installed with uv? Run: "
+                'uv tool install cdswap --with-executables-from claude-swap',
+                '找不到 cswap 指令，所以帳號沒有編號。用 uv 裝的話跑：uv tool install cdswap --with-executables-from claude-swap'))
     print_importable()
     return 0
 

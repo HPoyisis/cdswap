@@ -39,16 +39,21 @@ Claude Desktop stores the Code sidebar list and the local routine schedule **per
 - Claude Desktop on macOS or Windows. Linux is not supported (there is no Claude Desktop for Linux).
 - Python 3.12 or newer. `uv` and `pipx` fetch a suitable Python automatically.
 - Dependency: [claude-swap](https://github.com/realiti4/claude-swap) (MIT), which provides the full-screen UI components. It is installed with cdswap.
-- Optional: the `cswap` command-line tool (`uv tool install claude-swap`). Without it cdswap still works, but accounts have no numbers and `link-cli` has nothing to drive; you switch by account UUID prefix instead.
+- The `cswap` command on your PATH (see Install). Without it cdswap still works, but accounts have no numbers and `link-cli` has nothing to drive; you switch by account UUID prefix instead.
 
 ## Install
 
 ```bash
-uv tool install cdswap          # or: pipx install cdswap
+uv tool install cdswap --with-executables-from claude-swap   # also puts cswap on PATH
 cdswap install-command          # once: installs /cdswap-groups into ~/.claude/commands
 ```
 
-From a checkout: `uv tool install .`
+- claude-swap is installed inside cdswap's environment, but uv only links the main package's commands onto your PATH; `--with-executables-from claude-swap` links `cswap` too. Upgrades keep it.
+- Already installed cdswap without the flag? Run the same line again.
+- Already have cswap as its own tool (`uv tool install claude-swap`)? Leave the flag out: uv refuses to replace an existing `cswap` command.
+- pipx: `pipx install cdswap`, plus `pipx install claude-swap` for the `cswap` command.
+
+From a checkout: `uv tool install . --with-executables-from claude-swap`
 
 `install-command` honours `CLAUDE_CONFIG_DIR` if you set it.
 

@@ -378,6 +378,10 @@ def main():
         assert cas.resolve_target(troot, tstate, '2')[0] == uid(F2), 'cdswap switch 2 must pick the second account of the shared org'
         rc, out = run(troot, tstate, 'list')
         assert rc == 0 and '1: f1@x  f1f1f1f1' in out and '2: f2@x  f2f2f2f2' in out, out
+        assert "isn't on PATH" not in out, out
+        cas.CSWAP = os.path.join(tmp, 'team', 'no-such-cswap')   # cswap not on PATH (uv only links cdswap): say how to add it
+        rc, out = run(troot, tstate, 'list')
+        assert rc == 0 and "cswap isn't on PATH" in out and '--with-executables-from claude-swap' in out, out
     finally:
         cas.CSWAP, cas.CSWAP_SEQ = 'cswap', real_seq
 

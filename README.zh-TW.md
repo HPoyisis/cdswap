@@ -39,16 +39,21 @@ cdswap 讓多個 Claude 桌面 app（Claude Desktop）帳號看到**同一份 Co
 - macOS 或 Windows 上的 Claude 桌面 app。不支援 Linux（沒有 Linux 版 Claude 桌面 app）。
 - Python 3.12 以上。`uv` 和 `pipx` 會自動抓合適的 Python。
 - 相依套件：[claude-swap](https://github.com/realiti4/claude-swap)（MIT 授權），提供全螢幕介面的元件，安裝 cdswap 時會一起裝。
-- 選用：`cswap` 命令列工具（`uv tool install claude-swap`）。沒裝也能用 cdswap，只是帳號沒有編號、`link-cli` 也沒有對象可切；這時改用帳號 UUID 開頭切換。
+- 終端機要能直接打 `cswap` 指令（見下方安裝）。沒有的話也能用 cdswap，只是帳號沒有編號、`link-cli` 也沒有對象可切；這時改用帳號 UUID 開頭切換。
 
 ## 安裝
 
 ```bash
-uv tool install cdswap          # 或：pipx install cdswap
+uv tool install cdswap --with-executables-from claude-swap   # 連 cswap 指令一起建好
 cdswap install-command          # 只要跑一次：把 /cdswap-groups 裝到 ~/.claude/commands
 ```
 
-從原始碼目錄安裝：`uv tool install .`
+- claude-swap 會裝在 cdswap 的環境裡，但 uv 只替主套件建全域指令；加 `--with-executables-from claude-swap` 才會把 `cswap` 也建出來，之後升級會保留。
+- 已經裝過 cdswap、當時沒加這個參數：同一行再跑一次就好。
+- 已經另外單獨裝過 cswap（`uv tool install claude-swap`）：不要加這個參數，uv 不會覆蓋已存在的 `cswap` 指令，會直接報錯。
+- 用 pipx：`pipx install cdswap`，另外再 `pipx install claude-swap` 取得 `cswap` 指令。
+
+從原始碼目錄安裝：`uv tool install . --with-executables-from claude-swap`
 
 有設定 `CLAUDE_CONFIG_DIR` 的話，`install-command` 會裝到那裡。
 
