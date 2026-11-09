@@ -4,6 +4,7 @@ __pycache__/
 .cdswap-tmp-*
 probe-out/
 CLAUDE.local.md
+.claude/settings.local.json
 dist/
 build/
 *.egg-info/
