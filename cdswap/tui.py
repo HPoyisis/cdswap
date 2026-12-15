@@ -288,7 +288,7 @@ class CdswapApp(CswapApp):
             counts = {a: (d, sum(1 for f in os.listdir(d) if f.startswith('local_') and f.endswith('.json')))
                       for a, d in homes.items()}
             full = cdswap.plan(self.root, cdswap.load_state(self.state_dir))
-            # Keep only the summary the screen needs: the full plan carries the raw content of every session file (hundreds of MB) and must not stay resident
+            # Keep only the summary the screen needs: the full plan carries every session's data (a few hundred MB) and must not stay resident
             p = {k: full[k] for k in ('count', 'conflicts')}
             p['pending'] = bool(full['writes'] or full['removes'])
             p['importable'] = cdswap.importable_cli()

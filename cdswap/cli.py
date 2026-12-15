@@ -13,6 +13,7 @@ Merging is three-way: remember how things looked after the last sync and only ta
 Files are changed only while the app is closed, and every file touched is backed up first.
 """
 import argparse
+import hashlib
 import json
 import os
 import re
@@ -127,6 +128,34 @@ def compact(d):
     return dumps(d, separators=(',', ':'))
 
 
+def share(v, pool):
+    """Keep equal JSON values once. Every session file carries its own copy of the account's claude.ai connector config
+    (about 250 KB each, nearly always the same few connectors); holding all of them took about 3 GB for 3,000 sessions.
+    Nothing changes these values in place (plan() copies dicts and replaces top-level keys), so equal ones can be one
+    object. Lists are shared item by item too, because configs differ by one connector at a time."""
+    k = hashlib.sha256(compact(v)).digest()
+    got = pool.get(k)
+    if got is None:
+        if isinstance(v, list):
+            v = [share(x, pool) if isinstance(x, (dict, list)) else x for x in v]
+        got = pool[k] = v
+    return got
+
+
+def file_bytes(c):
+    """A session file's bytes, so a new copy stays byte-identical to its source. Raw bytes aren't kept in memory (see
+    share()): the file is read again and used only if it still holds the data that was planned with; otherwise that data
+    is written out compactly."""
+    try:
+        with open(c['path'], 'rb') as f:
+            raw = f.read()
+        if json.loads(raw) == c['data']:
+            return raw
+    except (OSError, ValueError):
+        pass
+    return compact(c['data'])
+
+
 def same(a, b):
     return (a is MISSING) == (b is MISSING) and (a is MISSING or a == b)
 
@@ -219,18 +248,19 @@ def app_org_map(root):
     return m
 
 
-def load_account(odir):
+def load_account(odir, pool):
     A = {'dir': odir, 'sessions': {}, 'tombs': {}, 'sched': None, 'arch': None, 'stale': []}
     for f in os.listdir(odir):
         p = os.path.join(odir, f)
         if f.startswith(TMP):
             A['stale'].append(p)   # temp file left by an interrupted run; removed on apply
         elif f.startswith('local_') and f.endswith('.json'):
-            raw, d = read_json(p)
+            _, d = read_json(p)
             if not isinstance(d, dict) or d.get('sessionId') != f[:-5]:
                 raise FormatError(t(f'{p}: sessionId does not match the file name', f'{p}：sessionId 與檔名不符'))
             st = os.stat(p)
-            A['sessions'][f[:-5]] = {'raw': raw, 'data': d, 'path': p, 'mtime_ns': st.st_mtime_ns, 'mode': st.st_mode & 0o777}
+            d = {k: share(v, pool) if isinstance(v, (dict, list)) else v for k, v in d.items()}
+            A['sessions'][f[:-5]] = {'data': d, 'path': p, 'mtime_ns': st.st_mtime_ns, 'mode': st.st_mode & 0o777}
         elif f.startswith('deleted_'):
             if not UUID.match(f[len('deleted_'):]):
                 raise FormatError(t(f'{p}: unexpected deletion marker file name', f'{p}：刪除標記檔名不符'))
@@ -265,7 +295,8 @@ def plan(root, state):
         state = {}
     prev = set(state.get('homes', {}))   # accounts in the last sync; a newly added account can't signal a deletion
     homes, skipped, warns = discover(root, state.get('homes', {}))
-    accts = {a: load_account(d) for a, d in homes.items()}
+    pool = {}   # equal values shared across all accounts (see share())
+    accts = {a: load_account(d, pool) for a, d in homes.items()}
     writes, removes, conflicts, notes = [], [], [], []   # writes: (path, bytes, mode, mtime_ns or None)
     count = {'new': 0, 'upd': 0, 'del': 0, 'arch': 0, 'sched': 0}
     # The source of truth for pins is the app's web layer and it follows the account: after a switch the app pushes that
@@ -323,6 +354,7 @@ def plan(root, state):
             pins_held[a] = pins_held.get(a, 0) + 1
         sess_state[sid] = {f: merged[f] for f in STATE_FIELDS if f in merged}
         mtime = max(c['mtime_ns'] for c in copies.values())
+        src = None   # the winning copy's file bytes, read once if some account gets it unchanged
         for a, A in accts.items():
             own = copies.get(a)
             new = dict(merged)
@@ -339,7 +371,11 @@ def plan(root, state):
             else:
                 count['new'] += 1
             final[a][sid] = new
-            body = w['raw'] if new == w['data'] else compact(new)
+            if new == w['data']:
+                src = src or file_bytes(w)
+                body = src
+            else:
+                body = compact(new)
             writes.append((os.path.join(A['dir'], sid + '.json'), body, (own or w)['mode'], mtime))
     new_state['sessions'] = sess_state
     for a, n in pins_held.items():

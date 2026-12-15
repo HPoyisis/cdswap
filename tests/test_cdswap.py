@@ -385,6 +385,28 @@ def main():
     finally:
         cas.CSWAP, cas.CSWAP_SEQ = 'cswap', real_seq
 
+    # ── memory: equal connector configs are kept once; copies stay byte-identical without holding raw bytes ──
+    mroot = os.path.join(tmp, 'mem', 'Claude', 'claude-code-sessions')
+    conn = [{'name': 'c1', 'uuid': 'u1', 'tools': [{'name': 't', 'description': '說明'}]}, {'name': 'c2', 'uuid': 'u2', 'tools': []}]
+    session(mroot, A, '11111111', t0, title='a', lastActivityAt=100, remoteMcpServersConfig=conn)
+    session(mroot, A, '22222222', t0, title='b', lastActivityAt=100, remoteMcpServersConfig=conn[:1] + [{'name': 'c3', 'uuid': 'u3', 'tools': []}])
+    pretty = path(mroot, B, J['33333333'])
+    os.makedirs(os.path.dirname(pretty), exist_ok=True)
+    with open(pretty, 'w', encoding='utf-8') as f:   # not compact JSON: a copy must keep these exact bytes
+        json.dump({'sessionId': S['33333333'], 'title': '縮排', 'lastActivityAt': 100, 'remoteMcpServersConfig': conn}, f, indent=2, ensure_ascii=False)
+    p = cas.plan(mroot, {})
+    sa, sb = p['accts'][uid(A)]['sessions'], p['accts'][uid(B)]['sessions']
+    ca = sa[S['11111111']]['data']['remoteMcpServersConfig']
+    assert ca is sb[S['33333333']]['data']['remoteMcpServersConfig'], 'equal connector configs are one object, across accounts'
+    assert sa[S['22222222']]['data']['remoteMcpServersConfig'][0] is ca[0], 'configs that differ by one connector share the rest'
+    assert not any('raw' in c for c in list(sa.values()) + list(sb.values())), 'raw file bytes are not kept in memory'
+    body = [b for w, b, _, _ in p['writes'] if w == path(mroot, A, J['33333333'])]
+    assert body == [open(pretty, 'rb').read()], 'a new copy keeps the source bytes, not a re-encoding'
+    with open(pretty, 'w', encoding='utf-8') as f:
+        f.write('{"sessionId": "changed after planning"}')
+    c = sb[S['33333333']]
+    assert cas.file_bytes(c) == cas.compact(c['data']), 'a source that changed after planning: write the planned data, not its new bytes'
+
     # ── missing app: friendly message, exit 2, and nothing created ──
     gone, err = os.path.join(tmp, 'no-app', 'claude-code-sessions'), io.StringIO()
     with redirect_stderr(err):
