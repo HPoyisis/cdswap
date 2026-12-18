@@ -116,6 +116,7 @@ cdswap switch 2           # 把 app 切到 2 號帳號
 - 存快照前會核對 app 記錄「目前帳號」的兩處是否一致，對不上就停手，不存錯快照。
 - 快照過期時，app 會要你重新登入一次，不會壞掉東西。
 - 你在 app 裡自己換帳號也沒關係：全螢幕介面每次輪詢都會重讀目前登入的帳號。
+- 切換後，在從別的帳號同步過來的 session 送第一則訊息時，Claude Code 可能先問「This session belongs to another account」、要你選用哪個帳號繼續；按繼續就能照常使用。
 
 ## 側邊欄分組與釘選（`/cdswap-groups`）
 

@@ -116,6 +116,7 @@ Exit codes: `0` success; `1` cancelled, another cdswap is running, or a usage pr
 - Before saving a snapshot cdswap checks that the two places where the app records the current account agree; if they don't, it stops instead of saving the wrong snapshot.
 - If a snapshot has expired, the app asks you to sign in again. Nothing breaks.
 - Switching accounts inside the app yourself is fine; the full-screen UI re-reads the signed-in account on every poll.
+- After a switch, the first message you send in a session synced from another account may stop at "This session belongs to another account" and ask which account to use. Choose to continue and the session works as usual.
 
 ## Sidebar groups and pins (`/cdswap-groups`)
 
