@@ -151,6 +151,7 @@ cdswap 會記住「上次同步後的樣子」（`~/.local/state/cdswap/state.js
 | session 對話進度 | 所有帳號取聯集；以「最後活動時間」最新的那份為準，避免舊副本蓋掉新進度 |
 | 封存、釘選、標題 | 取上次同步後改過的那份（多份都改過就取最晚改的）；再依 `isArchived` 重建每個帳號的封存清單。釘選（`isStarred`）只採信切過來後跑過 `/cdswap-groups` 的帳號 |
 | connector 設定 | `remoteMcpServersConfig`、`enabledMcpTools` 是各帳號自己的，覆寫時保留目標帳號原本的值 |
+| Remote Control | 連到 Remote Control 雲端 session 的資料（`bridgeSessionIds` 和相關欄位）屬於開啟它的帳號：各帳號保留自己的，新複製到別的帳號時不帶過去。0.1.4 以前的版本把它們複製到每個帳號，切換後 app 會報「Previous session is unavailable」；升到 0.1.5 後的第一次同步會在所有帳號一次清掉，需要的 session 再打 `/remote-control` 重開 |
 | 刪除 | 任一帳號刪掉的 session，其他帳號也一起刪並補上刪除標記；但刪除之後又有新對話的，**不動它、列出來讓你決定** |
 | 本機 routine | 逐筆、逐欄位合併；`lastRunAt` 取最晚，避免切換帳號後重複補跑；某帳號刪掉的 routine 各帳號一起刪，但**整張表被清空視為 app 重設**，用上次同步的版本補回 |
 

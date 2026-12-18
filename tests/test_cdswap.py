@@ -407,6 +407,35 @@ def main():
     c = sb[S['33333333']]
     assert cas.file_bytes(c) == cas.compact(c['data']), 'a source that changed after planning: write the planned data, not its new bytes'
 
+    # ── Remote Control: cloud links stay with the account that made them; older versions' copies are cleared once ──
+    rapp = os.path.join(tmp, 'rc', 'Claude')
+    rroot, rstate = os.path.join(rapp, 'claude-code-sessions'), os.path.join(tmp, 'rc', 'state')
+    rc_a = {'bridgeSessionIds': ['cse_a1'], 'remoteControlUserEnabled': True, 'pinCopyId': 'cse_a1'}
+    session(rroot, A, '11111111', t0, title='rc', lastActivityAt=100, **rc_a)                     # only in A
+    session(rroot, A, '22222222', t0, title='both', lastActivityAt=100, bridgeSessionIds=['cse_a2'])
+    session(rroot, B, '22222222', t0, title='both', lastActivityAt=200, completedTurns=3, bridgeSessionIds=['cse_b2'])
+    assert run(rroot, rstate)[0] == 0
+    b1 = get(rroot, B, J['11111111'])
+    assert b1['title'] == 'rc' and not set(b1) & set(cas.REMOTE_LOCAL), f'a new copy for another account carries no Remote Control fields: {b1}'
+    assert all(get(rroot, A, J['11111111'])[k] == v for k, v in rc_a.items()), 'the account that made the links keeps them'
+    a2, b2 = get(rroot, A, J['22222222']), get(rroot, B, J['22222222'])
+    assert a2['completedTurns'] == 3 and a2['bridgeSessionIds'] == ['cse_a2'] and b2['bridgeSessionIds'] == ['cse_b2'], 'progress syncs, links stay per account'
+    assert cas.load_state(rstate)['remote_local'] is True, 'a first sync has nothing to clear'
+    assert not cas.plan(rroot, cas.load_state(rstate))['writes']
+    st = cas.load_state(rstate)   # state written by an older version: links were copied everywhere, clear them once in every account
+    del st['remote_local']
+    cas.save_state(rstate, st)
+    before = snap(rapp)
+    rc, out = run(rroot, rstate)
+    assert rc == 0 and 'clearing the cloud links of 2 session(s)' in out, out
+    for x in (A, B):
+        for n in ('11111111', '22222222'):
+            d = get(rroot, x, J[n])
+            assert d['title'] and not set(d) & set(cas.REMOTE_LOCAL), f'{x} {n}: {d}'
+    p = cas.plan(rroot, cas.load_state(rstate))
+    assert not p['writes'] and not p['notes'], 'cleared once only'
+    assert run(rroot, rstate, 'restore')[0] == 0 and snap(rapp) == before, 'the clearing can be undone'
+
     # ── missing app: friendly message, exit 2, and nothing created ──
     gone, err = os.path.join(tmp, 'no-app', 'claude-code-sessions'), io.StringIO()
     with redirect_stderr(err):

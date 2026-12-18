@@ -98,6 +98,15 @@ CONFIG = 'claude_desktop_config.json'   # one level above root
 UUID = re.compile(r'^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$')
 # Each account's own claude.ai connector settings: keep the target account's values when overwriting an existing copy
 ACCOUNT_LOCAL = ('remoteMcpServersConfig', 'enabledMcpTools')
+# Remote Control and cloud links: IDs of server-side objects owned by the account that made them (another account gets
+# "Session ... not found", and at launch the app retries them: "Previous session is unavailable"), plus the switches that
+# make the app reattach them. Each account keeps its own values and a new copy for another account gets none. Names from the
+# app's session serializer and from the fields it drops when it copies a session itself (app as of 2026-12-18).
+REMOTE_LOCAL = ('bridgeSessionIds', 'cloudSessionId', 'cloudSpawnedTasks', 'envScopeId', 'startedFromEnvironmentId',
+                'pinCopyId', 'remoteClientLimits', 'remoteControlAsk', 'remoteControlAutoEligible', 'remoteControlAwaitsSignIn',
+                'remoteControlCopyKeptToPark', 'remoteControlDescendant', 'remoteControlFollowsStarter',
+                'remoteControlKeptServerCopyId', 'remoteControlLiveAtUpdateQuit', 'remoteControlSpawn',
+                'remoteControlStartChoice', 'remoteControlUserEnabled', 'remoteControlUserRequested', 'remoteControlUserToggled')
 # User-controlled fields that don't follow conversation progress: take the copy changed since the last sync
 STATE_FIELDS = ('isArchived', 'isStarred', 'title')
 RUN_FIELDS = ('lastRunAt', 'lastScheduledFor')
@@ -303,7 +312,11 @@ def plan(root, state):
     # account's old pins back into isStarred (seen in the 10-15 log), which looks exactly like a user change. So only trust
     # pin changes from the account that has run /cdswap-groups since the switch (pins_ok).
     pins_ok, pins_held = state.get('pins_ok'), {}
-    new_state = {'version': STATE_VERSION, 'homes': {a: os.path.basename(d) for a, d in homes.items()}, 'pins_ok': pins_ok}
+    new_state = {'version': STATE_VERSION, 'homes': {a: os.path.basename(d) for a, d in homes.items()}, 'pins_ok': pins_ok,
+                 'remote_local': True}
+    # Before 0.1.5 the REMOTE_LOCAL fields were copied to every account, so no copy shows which account owns its IDs:
+    # clear them once in every account, after which each account keeps its own
+    reset_remote, cleared = bool(state.get('sessions')) and not state.get('remote_local'), 0
     for A in accts.values():
         removes += A['stale']
 
@@ -355,11 +368,16 @@ def plan(root, state):
         sess_state[sid] = {f: merged[f] for f in STATE_FIELDS if f in merged}
         mtime = max(c['mtime_ns'] for c in copies.values())
         src = None   # the winning copy's file bytes, read once if some account gets it unchanged
+        if reset_remote and any(k in c['data'] for c in copies.values() for k in REMOTE_LOCAL):
+            cleared += 1
         for a, A in accts.items():
             own = copies.get(a)
             new = dict(merged)
+            if own is None or reset_remote:
+                for k in REMOTE_LOCAL:
+                    new.pop(k, None)
             if own is not None:
-                for k in ACCOUNT_LOCAL + (('isStarred',) if a in held else ()):
+                for k in ACCOUNT_LOCAL + (() if reset_remote else REMOTE_LOCAL) + (('isStarred',) if a in held else ()):
                     if k in own['data']:
                         new[k] = own['data'][k]
                     else:
@@ -378,6 +396,11 @@ def plan(root, state):
                 body = compact(new)
             writes.append((os.path.join(A['dir'], sid + '.json'), body, (own or w)['mode'], mtime))
     new_state['sessions'] = sess_state
+    if cleared:
+        notes.append(t(f'Remote Control: clearing the cloud links of {cleared} session(s) in every account, once. Older versions copied'
+                       " them to all accounts, so it can't be told which account owns them. Turn it on again with /remote-control where needed",
+                       f'Remote Control：一次清掉 {cleared} 個 session 在所有帳號的雲端連結。舊版把它們複製到每個帳號，'
+                       '已經分不出屬於哪個帳號；需要的 session 再打 /remote-control 重開'))
     for a, n in pins_held.items():
         notes.append(t(f"pins: account {a[:8]} hasn't run /cdswap-groups in the app since the switch, so its {n} pin change(s)"
                        ' are not synced yet (most likely old pins the app brought back; they will be used once it has run)',
