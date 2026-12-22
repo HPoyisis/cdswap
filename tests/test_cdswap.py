@@ -3,9 +3,11 @@
 
 Run: python tests/test_cdswap.py (stdlib only, Python 3.9+)
 """
+import inspect
 import io
 import json
 import os
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -264,9 +266,10 @@ def main():
         os.utime(p, (t0, t0))
         return p
 
-    def fake_plan(sess_a, sess_b=()):   # {conversation: its Remote Control IDs or other fields}
+    def fake_plan(sess_a, sess_b=(), old=(), owner={}):   # {conversation: its Remote Control IDs or other fields}; old = IDs that were cleared once
         side = lambda s: {f'local_{c}': {'cliSessionId': c, **(v if isinstance(v, dict) else {'bridgeSessionIds': v})} for c, v in dict(s).items()}
-        return {'final': {uid(A): side(sess_a), uid(B): side(sess_b)}, 'homes': {uid(A): f'/x/{org(A)}', uid(B): f'/x/{org(B)}'}}
+        return {'final': {uid(A): side(sess_a), uid(B): side(sess_b)}, 'homes': {uid(A): f'/x/{org(A)}', uid(B): f'/x/{org(B)}'},
+                'state': {'old_links': {'local_x': list(old)}}, 'owner': {k: uid(v) for k, v in owner.items()}}
 
     P = fake_plan({'own': ['session_old', 'session_a'], 'cleared': ['session_a0'], 'round': ['session_r'], 'fork': ['session_f'], 'none': [], 'mine': [],
                    'label': ['session_l', 'session_new'], 'newer': ['session_n1'], 'first': [], 'wrong': [], 'empty': [], 'nolink': [], 'arch': {'isArchived': True}, 'term': [], 'torn': [], 'cut': [], 'gone': []}, {'wrong': ['session_w']})
@@ -325,6 +328,20 @@ def main():
     cas.LINK_TAIL = 4000
     assert [x for x, _ in cas.plan_links(proj, P, uid(A))] == [far]
     cas.LINK_TAIL = saved_tail
+    G = fake_plan({'back': ['session_a']}, old=['session_a'])
+    back = talk('back', link('back', 'cse_a', A), link('back', 'cse_b', B))
+    assert cas.plan_links(proj, G, uid(A)) == [(back, link('back', '').encode())], 'a link that plan() gave back may point to an archived copy: start a new one'
+    assert [x for _, x in cas.plan_links(proj, fake_plan({'back': ['session_a']}), uid(A))] == [link('back', 'cse_a', A).encode()], "the app's own link is repeated"
+    talk('back', link('back', 'cse_a', A))
+    assert cas.plan_links(proj, G, uid(A)) == [(back, link('back', '').encode())], 'also when the last one to use it was this account'
+    talk('back', link('back', 'cse_a', B))
+    assert cas.plan_links(proj, fake_plan({'back': ['session_a']}, {'back': []}, old=['session_a']), uid(B)) == [(back, link('back', '').encode())], "A's link under B's name"
+    talk('back', link('back', 'cse_01BBBB9', A))   # B's by its start, in nobody's list, and labelled as A's
+    for own, old, want in (({'01BBBB': B}, [], 1), ({'01BBBB': A}, [], 0), ({'01AAAA': A}, [], 0), ({}, ['session_01BBBB9'], 1)):
+        assert len(cas.plan_links(proj, fake_plan({'back': []}, old=old, owner=own), uid(A))) == want, (own, old)
+    talk('back', link('back', 'cse_01BBBB9', B))   # in A's list by mistake: B's by its start
+    assert cas.plan_links(proj, fake_plan({'back': ['session_01BBBB9']}, owner={'01BBBB': B}), uid(A)) == [(back, link('back', '').encode())]
+    os.remove(back)
     buf, full = io.StringIO(), open(far, 'rb').read()
     with redirect_stdout(buf):
         assert cas.add_links([(os.path.join(proj, 'missing.jsonl'), b'x'), (far, b'x')]) == 1 and 'not updated' in buf.getvalue(), 'a file that is gone is only reported'
@@ -602,6 +619,155 @@ def main():
     p = cas.plan(rroot, cas.load_state(rstate))
     assert not p['writes'] and not p['notes'], 'cleared once only'
     assert run(rroot, rstate, 'restore')[0] == 0 and snap(rapp) == before, 'the clearing can be undone'
+
+    # ── the cleared links come back, each to its own account, so the app stops listing the old cloud copies separately ──
+    oapp = os.path.join(tmp, 'old', 'Claude')
+    oroot, ostate = os.path.join(oapp, 'claude-code-sessions'), os.path.join(tmp, 'old', 'state')
+    mix = ['session_01AAAAk1', 'session_01BBBBk1', 'session_01AAAAk2', 'session_7random7']   # 0.1.4 copied every link to every account
+    for x in (A, B):
+        session(oroot, x, '11111111', t0, title='one', lastActivityAt=100, bridgeSessionIds=mix)
+        session(oroot, x, '22222222', t0, title='two', lastActivityAt=100, isArchived=True, bridgeSessionIds=['cse_01AAAAk3'])
+        session(oroot, x, '33333333', t0, title='three', lastActivityAt=100)
+        session(oroot, x, '44444444', t0, title='odd', lastActivityAt=100, bridgeSessionIds=['session_01AAAAk4'])
+    assert run(oroot, ostate)[0] == 0
+    st = cas.load_state(ostate)
+    del st['remote_local'], st['old_links']   # as 0.1.4 left it
+    cas.save_state(ostate, st)
+    assert run(oroot, ostate)[0] == 0
+    links = lambda x, n: get(oroot, x, J[n]).get('bridgeSessionIds')
+    assert not any(links(x, n) for x in (A, B) for n in ('11111111', '22222222')), 'cleared in every account first'
+    kept = cas.load_state(ostate)['old_links']
+    assert kept[S['11111111']] == mix and S['33333333'] not in kept, f'the clearing remembers what it took away: {kept}'
+    st = cas.load_state(ostate)
+    del st['old_links']   # as 0.1.5 left it: only the backup still has the links
+    cas.save_state(ostate, st)
+    assert cas.cleared_links(ostate, tuple(cas.backups(ostate))) == kept, 'read from the backup of the clearing sync'
+    assert not cas.plan_now(oroot, ostate)['writes'], 'nobody has a new link yet, so nobody can claim an old one'
+    put(oroot, A, J['11111111'], {**get(oroot, A, J['11111111']), 'bridgeSessionIds': ['session_01AAAAn9']})
+    put(oroot, A, J['44444444'], {**get(oroot, A, J['44444444']), 'bridgeSessionIds': [{'id': 'new format'}]})
+    rc, out = run(oroot, ostate)
+    assert rc == 0 and 'linked 3 old cloud copies' in out, out
+    assert links(A, '11111111') == ['session_01AAAAk1', 'session_01AAAAk2', 'session_01AAAAn9'], 'own links back, the current one stays last'
+    assert links(A, '22222222') == ['cse_01AAAAk3'], 'an archived session gets its links back too'
+    assert links(A, '44444444') == [{'id': 'new format'}], 'a format we do not know is left alone'
+    assert not any(links(B, n) for n in ('11111111', '22222222', '44444444')), "never another account's link"
+    assert not {k for n in ('11111111', '22222222') for k in get(oroot, A, J[n])} & (set(cas.REMOTE_LOCAL) - {'bridgeSessionIds'}), 'links only, no switch that turns Remote Control on'
+    p = cas.plan_now(oroot, ostate)
+    assert not p['writes'] and not p['notes'], 'the second run has nothing to do'
+    put(oroot, B, J['33333333'], {**get(oroot, B, J['33333333']), 'bridgeSessionIds': ['session_01BBBBn1']})
+    assert run(oroot, ostate)[0] == 0
+    assert links(B, '11111111') == ['session_01BBBBk1'] and not links(B, '22222222'), 'another account claims its own later'
+    st = cas.load_state(ostate)
+    del st['old_links']
+    cas.save_state(ostate, st)
+    assert len(cas.backups(ostate)) >= 3 and cas.cleared_links(ostate, tuple(cas.backups(ostate))) == kept, 'newer backups are passed over'
+    put(oroot, B, J['22222222'], {**get(oroot, B, J['22222222']), 'bridgeSessionIds': ['session_01AAAAz1']})
+    put(oroot, A, J['33333333'], {**get(oroot, A, J['33333333']), 'bridgeSessionIds': ['session_01AAAAn8']})
+    put(oroot, A, J['11111111'], {k: v for k, v in get(oroot, A, J['11111111']).items() if k != 'bridgeSessionIds'})
+    p = cas.plan_now(oroot, ostate)
+    assert not p['final'][uid(A)][S['11111111']].get('bridgeSessionIds'), 'two accounts with the same start: not sure whose, so nobody gets them'
+
+    def era(name, n='01AAAA'):   # two accounts as 0.1.4 left them: every link in both; returns (root, state, links of a session)
+        r, st_dir = os.path.join(tmp, name, 'Claude', 'claude-code-sessions'), os.path.join(tmp, name, 'state')
+        for x in (A, B):
+            for k in ('11111111', '22222222', '33333333'):
+                session(r, x, k, t0, title=k, lastActivityAt=100, bridgeSessionIds=[f'session_{n}{k[0]}', f'session_01BBBB{k[0]}'])
+        assert run(r, st_dir)[0] == 0
+        old = cas.load_state(st_dir)
+        for k in ('remote_local', 'old_links'):
+            del old[k]
+        cas.save_state(st_dir, old)
+        return r, st_dir, lambda x, k: get(r, x, J[k]).get('bridgeSessionIds')
+
+    def forget(st_dir):   # as 0.1.5 left the state
+        old = cas.load_state(st_dir)
+        cas.save_state(st_dir, {k: v for k, v in old.items() if k != 'old_links'})
+
+    def relink(r, x, k, i):   # the app makes a new link
+        d = get(r, x, J[k])
+        put(r, x, J[k], {**d, 'bridgeSessionIds': (d.get('bridgeSessionIds') or []) + [i]})
+
+    # a session deleted in A and still used in B was never cleared: it must not teach that A's links are B's
+    r, sd, of = era('conflict')
+    os.remove(path(r, A, J['33333333']))
+    put(r, A, 'deleted_' + uid('33333333'), 150)
+    put(r, B, J['33333333'], {**get(r, B, J['33333333']), 'lastActivityAt': 200})
+    assert run(r, sd)[0] == 0 and of(B, '33333333') and not of(B, '11111111')
+    forget(sd)   # cleared by 0.1.5, which didn't note the session it left out
+    relink(r, B, '33333333', 'session_01AAAAx')   # the backups know only some of the links it still has
+    p = cas.plan_now(r, sd)
+    assert 'session_01AAAAx' in p['state']['old_links'][S['33333333']] and p['owner'] == {}, p['owner']
+    cas.save_state(sd, {**cas.load_state(sd), 'old_links': {S['33333333']: ['session_01AAAA3']}})
+    assert 'session_01AAAAx' in cas.plan_now(r, sd)['state']['old_links'][S['33333333']], 'an entry that has only some of them is completed'
+    forget(sd)
+    relink(r, B, '11111111', 'session_01BBBBn')
+    assert run(r, sd)[0] == 0
+    assert of(B, '22222222') == ['session_01BBBB2'] and of(B, '11111111') == ['session_01BBBB1', 'session_01BBBBn'] and not of(A, '22222222'), of(B, '22222222')
+    relink(r, B, '11111111', 'session_01AAAA1')   # one of A's old links under B: it was cleared, so it says nothing about whose it is
+    assert run(r, sd)[0] == 0 and of(B, '22222222') == ['session_01BBBB2'], of(B, '22222222')
+    relink(r, A, '11111111', 'session_01AAAAn')
+    assert run(r, sd)[0] == 0 and of(A, '22222222') == ['session_01AAAA2'], 'and it does not keep A from getting its own'
+
+    os.remove(path(r, A, 'deleted_' + uid('33333333')))   # the app removes the marker, e.g. when the conversation is imported again
+    os.remove(path(r, B, 'deleted_' + uid('33333333'))) if os.path.exists(path(r, B, 'deleted_' + uid('33333333'))) else None
+    for x in (A, B):   # nobody has a new link any more
+        put(r, x, J['11111111'], {k: v for k, v in get(r, x, J['11111111']).items() if k != 'bridgeSessionIds'})
+        put(r, x, J['22222222'], {k: v for k, v in get(r, x, J['22222222']).items() if k != 'bridgeSessionIds'})
+    assert run(r, sd)[0] == 0 and not of(A, '22222222') and not of(B, '22222222'), 'its old links teach nothing after the marker is gone either'
+
+    # the clearing was interrupted and run again: both backups count, also when this version reads them after 0.1.5
+    r, sd, of = era('interrupted')
+    real, left = cas.atomic_write, [3]
+
+    def failing(p_, *a):
+        if p_.startswith(r) and p_.endswith('.json'):
+            left[0] -= 1
+            if left[0] < 0:
+                raise OSError('disk full')
+        return real(p_, *a)
+    cas.atomic_write = failing
+    try:
+        run(r, sd)
+        raise AssertionError('should have failed')
+    except OSError:
+        pass
+    finally:
+        cas.atomic_write = real
+    assert run(r, sd)[0] == 0
+    full = {S[k]: [f'session_01AAAA{k[0]}', f'session_01BBBB{k[0]}'] for k in ('11111111', '22222222', '33333333')}
+    assert cas.load_state(sd)['old_links'] == full, cas.load_state(sd)['old_links']
+    forget(sd)
+    assert cas.cleared_links(sd, tuple(cas.backups(sd))) == full
+
+    # the first run is undone after the backup of the clearing is gone: the restore's own backup still knows the links
+    relink(r, A, '11111111', 'session_01AAAAn')
+    assert run(r, sd)[0] == 0 and of(A, '22222222') == ['session_01AAAA2']
+    for b in cas.backups(sd)[:-1]:
+        shutil.rmtree(os.path.join(sd, 'backups', b))
+    assert run(r, sd, 'restore')[0] == 0 and not of(A, '22222222') and 'old_links' not in cas.load_state(sd)
+    assert run(r, sd)[0] == 0 and of(A, '22222222') == ['session_01AAAA2'], 'linked again'
+
+    forget(sd)   # the state is lost after the links were given back (interrupted run, older version in between): they still count as old
+    assert cas.plan_now(r, sd)['state']['old_links'] == full and of(A, '22222222') == ['session_01AAAA2']
+    cas.save_state(sd, {})
+    assert cas.plan_now(r, sd)['state']['old_links'] == full, 'also with no state at all'
+
+    # a damaged backup costs links at most, never the sync
+    forget(sd)
+    for n, text in {'20000101-000000': '', '20000101-000001': '{"state": {"sessions": {"a": {}}}, "saved": ["x/local_1.json"]}', '20000101-000002': '[]'}.items():
+        os.makedirs(os.path.join(sd, 'backups', n))
+        with open(os.path.join(sd, 'backups', n, 'manifest.json'), 'w', encoding='utf-8') as f:
+            f.write(text)
+    assert run(r, sd, 'sync', '--dry-run')[0] == 0 and cas.cleared_links(sd, tuple(cas.backups(sd)))[S['22222222']]
+
+    # first install on 0.1.5: nothing was cleared, so the first backup holds live links, not old ones
+    r, sd = os.path.join(tmp, 'first', 'Claude', 'claude-code-sessions'), os.path.join(tmp, 'first', 'state')
+    session(r, A, '11111111', t0, title='x', lastActivityAt=100, bridgeSessionIds=['session_01AAAA1'])
+    session(r, B, '11111111', t0, title='x', lastActivityAt=200, bridgeSessionIds=['session_01BBBB1'])
+    assert run(r, sd)[0] == 0 and len(cas.backups(sd)) == 1
+    forget(sd)
+    assert cas.cleared_links(sd, tuple(cas.backups(sd))) == {}
+    assert ' plan(' not in inspect.getsource(cas.main), 'main() plans only through plan_now(), or the cleared links are lost for good'
 
     # ── missing app: friendly message, exit 2, and nothing created ──
     gone, err = os.path.join(tmp, 'no-app', 'claude-code-sessions'), io.StringIO()

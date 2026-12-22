@@ -14,6 +14,7 @@ Files are changed only while the app is closed, and every file overwritten or de
 files only ever get one Remote Control line appended (see plan_links).
 """
 import argparse
+import functools
 import hashlib
 import json
 import os
@@ -302,9 +303,67 @@ def activity(c):
     return v if isinstance(v, (int, float)) else 0
 
 
+def bare(x):
+    """A cloud session ID without its prefix: the app writes session_<id>, Claude Code writes cse_<id>."""
+    return x.split('_', 1)[-1]
+
+
+def link_ids(d):
+    """A session's cloud session IDs, or None if the field has a format we don't know."""
+    v = d.get('bridgeSessionIds', [])
+    return v if isinstance(v, list) and all(isinstance(x, str) for x in v) else None
+
+
+@functools.lru_cache(maxsize=1)
+def cleared_links(state_dir, bids):
+    """{sid: [cloud session IDs]} that the one-time clearing of 0.1.5 took away, read from the backups (bids, oldest first)."""
+    old = {}
+
+    def add(sid, ids):
+        have = old.setdefault(sid, [])
+        have += [i for i in ids if i not in have]
+    for b in bids:
+        bdir = os.path.join(state_dir, 'backups', b)
+        try:   # a damaged backup only means fewer links back
+            man = read_json(os.path.join(bdir, 'manifest.json'))[1]
+            st = man.get('state') or {}
+            for sid, ids in (st.get('old_links') or {}).items():   # found by an earlier run whose state was then restored away
+                add(sid, ids)
+            # Take every backup from before the clearing: an interrupted clearing leaves two, each with part of the links
+            saved = man['saved'] if st.get('sessions') and not st.get('remote_local') else []
+        except (OSError, ValueError, KeyError, TypeError, AttributeError):
+            continue
+        for rel in saved:
+            sid, ext = os.path.splitext(os.path.basename(rel))
+            if ext != '.json' or not sid.startswith('local_'):
+                continue
+            try:
+                with open(os.path.join(bdir, 'files', rel), 'rb') as f:
+                    raw = f.read()
+                ids = link_ids(json.loads(raw)) if b'"bridgeSessionIds"' in raw else None
+            except (OSError, ValueError, AttributeError):
+                continue
+            if ids:
+                add(sid, ids)
+    return old
+
+
+def all_links(copies):
+    """The cloud session IDs that any account's copy of a session has."""
+    return list(dict.fromkeys(i for c in copies.values() for i in link_ids(c['data']) or []))
+
+
+def plan_now(root, state_dir):
+    """plan() with the saved state, plus the links cleared by 0.1.5 if the state doesn't have them yet."""
+    state = load_state(state_dir)
+    if 'old_links' not in state:
+        state['old_links'] = cleared_links(state_dir, tuple(backups(state_dir)))
+    return plan(root, state)
+
+
 def plan(root, state):
     if state.get('version') != STATE_VERSION:
-        state = {}
+        state = {'old_links': state.get('old_links')}
     prev = set(state.get('homes', {}))   # accounts in the last sync; a newly added account can't signal a deletion
     homes, skipped, warns = discover(root, state.get('homes', {}))
     pool = {}   # equal values shared across all accounts (see share())
@@ -332,6 +391,20 @@ def plan(root, state):
     for A in accts.values():
         sids |= set(A['sessions'])
     base_sess, sess_state = state.get('sessions', {}), {}
+
+    # The app lists a cloud copy as a session of its own unless some local session has its ID, so clearing the links made every
+    # old copy show up. IDs of one account share their first 6 characters (seen on 4 accounts, 2026-12-22): learn whose they are
+    # from the links made since the clearing, and give each account only its own IDs back. A session that is deleted in one
+    # account and still used in another was never cleared, so it teaches nothing.
+    old_links = dict(state.get('old_links') or {})
+    relinked = 0
+    was, seen = {bare(i) for v in old_links.values() for i in v}, {}
+    for a, A in accts.items():
+        for sid, c in A['sessions'].items():
+            for i in link_ids(c['data']) or [] if sid not in tomb and not reset_remote else []:
+                if bare(i) not in was:
+                    seen.setdefault(bare(i)[:6], set()).add(a)
+    owner = {k: min(v) for k, v in seen.items() if len(v) == 1}
     final = {a: {} for a in accts}   # each account's session data after apply; used to rebuild the archive list
     for sid in sorted(sids):
         copies = {a: A['sessions'][sid] for a, A in accts.items() if sid in A['sessions']}
@@ -341,6 +414,8 @@ def plan(root, state):
                 conflicts.append((sid, max(copies.values(), key=activity)['data'].get('title') or ''))
                 for a, c in copies.items():
                     final[a][sid] = c['data']
+                if all_links(copies):   # these were never cleared: they must teach nothing even when the marker is gone one day
+                    old_links[sid] = list(dict.fromkeys(old_links.get(sid, []) + all_links(copies)))
                 continue
             for c in copies.values():
                 removes.append(c['path'])
@@ -373,6 +448,9 @@ def plan(root, state):
         src = None   # the winning copy's file bytes, read once if some account gets it unchanged
         if reset_remote and any(k in c['data'] for c in copies.values() for k in REMOTE_LOCAL):
             cleared += 1
+            ids = list(dict.fromkeys(old_links.get(sid, []) + all_links(copies)))
+            if ids:
+                old_links[sid] = ids
         for a, A in accts.items():
             own = copies.get(a)
             new = dict(merged)
@@ -385,6 +463,13 @@ def plan(root, state):
                         new[k] = own['data'][k]
                     else:
                         new.pop(k, None)
+            have = link_ids(new)
+            if have is not None:
+                back = [i for i in old_links.get(sid, []) if owner.get(bare(i)[:6]) == a and bare(i) not in map(bare, have)]
+                if back:
+                    new['bridgeSessionIds'] = back + have   # the last one is the current one
+                    relinked += len(back)
+            if own is not None:
                 if new == own['data']:
                     final[a][sid] = own['data']
                     continue
@@ -398,7 +483,10 @@ def plan(root, state):
             else:
                 body = compact(new)
             writes.append((os.path.join(A['dir'], sid + '.json'), body, (own or w)['mode'], mtime))
-    new_state['sessions'] = sess_state
+    new_state['sessions'], new_state['old_links'] = sess_state, old_links
+    if relinked:
+        notes.append(t(f'Remote Control: linked {relinked} old cloud copies to their sessions again, so the app stops listing them separately',
+                       f'Remote Control：把 {relinked} 個舊的雲端副本接回原本的 session，app 就不會再把它們另外列出來'))
     if cleared:
         notes.append(t(f'Remote Control: clearing the cloud links of {cleared} session(s) in every account, once. Older versions copied'
                        " them to all accounts, so it can't be told which account owns them. Turn it on again with /remote-control where needed",
@@ -468,7 +556,7 @@ def plan(root, state):
     # ── sidebar groups: only record a template, write no files (see capture_groups) ──
     groups_note = capture_groups(root, homes, state, new_state)
 
-    return {'homes': homes, 'skipped': skipped, 'warns': warns, 'accts': accts, 'final': final, 'writes': writes,
+    return {'homes': homes, 'skipped': skipped, 'warns': warns, 'accts': accts, 'final': final, 'owner': owner, 'writes': writes,
             'removes': removes, 'conflicts': conflicts, 'count': count, 'sched_report': sched_report,
             'groups_note': groups_note, 'notes': notes, 'state': new_state}
 
@@ -708,15 +796,18 @@ def plan_links(projects, p, target):
     that line belongs to another account, the first try after a switch fails ("Previous session is unavailable"). A later line
     wins, so repeat the target account's own latest line, or add an empty one ("start a new one") if the file has none.
     The owner in a line can be wrong (Claude Code carries it over from an earlier line), so go by each account's own list of IDs.
+    An ID that was cleared once (old_links) is never used again, whatever its label says: plan() gave it back only to keep the
+    app's list short, and the copy may be archived by now.
     """
-    def bare(x):   # the app writes session_<id>, Claude Code writes cse_<id>
-        return x.split('_', 1)[-1]
     try:
+        old = {bare(x) for v in (p['state'].get('old_links') or {}).values() for x in v}
         ids = {a: {bare(x) for d in f.values() for x in d.get('bridgeSessionIds') or []} for a, f in p['final'].items()}
         want = {d['cliSessionId'] for d in p['final'][target].values() if d.get('cliSessionId') and not d.get('isArchived')}
     except (TypeError, AttributeError) as e:
         raise FormatError(f'bridgeSessionIds / cliSessionId: {e!r}')
-    own, known = ids[target], set().union(*ids.values())
+    owner = p['owner']   # {first 6 characters of an ID: the account whose IDs start like that}
+    own = {i for i in ids[target] - old if owner.get(i[:6], target) == target}
+    known = set().union(old, *ids.values())
     want -= open_conversations(projects)
     out, head = [], b'{"type":"bridge-session",'
     for folder in ls(projects):
@@ -739,7 +830,8 @@ def plan_links(projects, p, target):
                     continue
             try:
                 recs = [r for r in recs if r['sessionId'] == cli]   # a fork's file can start with its parent's lines
-                if recs and recs[-1].get('ownerAccountUuid') == target and bare(recs[-1]['bridgeSessionId']) not in known:
+                last = bare(recs[-1]['bridgeSessionId']) if recs else ''
+                if recs and recs[-1].get('ownerAccountUuid') == target and last not in known and owner.get(last[:6], target) == target:
                     continue   # labelled as this account's and in nobody's list, e.g. made in a terminal: believe the label
                 mine = [r for r in recs if bare(r['bridgeSessionId']) in own][-1:]
                 if mine:
@@ -1359,7 +1451,7 @@ def main(argv=None):
             print(t(f'▸ Saving the login of the current account {str(cur)[:8]}…', f'▸ 存下目前帳號 {str(cur)[:8]} 的登入…'), flush=True)
             save_login(app_dir, args.state, cur)
             print(t('▸ Syncing sessions, archive, routines…', '▸ 同步 session、封存、routine…'), flush=True)
-            p = plan(root, load_state(args.state))
+            p = plan_now(root, args.state)
             report(p)
             if p['writes'] or p['removes']:
                 bid = apply(root, args.state, p['writes'], p['removes'], p['state'])
@@ -1388,7 +1480,7 @@ def main(argv=None):
                     '切換完成。到 app 任一 session 打 /cdswap-groups 套用側邊欄分組。'), flush=True)
             return 0
 
-        p = plan(root, load_state(args.state))
+        p = plan_now(root, args.state)
         report(p)
         if args.dry_run:
             print(t('(Preview only; no files were written)', '（預覽模式，沒有寫入任何檔）'))
@@ -1405,7 +1497,7 @@ def main(argv=None):
             closed = True
             if not do_quit():
                 return 3
-            p = plan(root, load_state(args.state))   # the app may have written files while quitting: plan again
+            p = plan_now(root, args.state)   # the app may have written files while quitting: plan again
             print(t('— App closed; results after rescanning —', '— app 已關閉，重新掃描後的結果 —'))
             report(p)
         bid = apply(root, args.state, p['writes'], p['removes'], p['state'])

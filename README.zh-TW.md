@@ -153,7 +153,7 @@ cdswap 會記住「上次同步後的樣子」（`~/.local/state/cdswap/state.js
 | session 對話進度 | 所有帳號取聯集；以「最後活動時間」最新的那份為準，避免舊副本蓋掉新進度 |
 | 封存、釘選、標題 | 取上次同步後改過的那份（多份都改過就取最晚改的）；再依 `isArchived` 重建每個帳號的封存清單。釘選（`isStarred`）只採信跑過一次 `/cdswap-groups` 的帳號 |
 | connector 設定 | `remoteMcpServersConfig`、`enabledMcpTools` 是各帳號自己的，覆寫時保留目標帳號原本的值 |
-| Remote Control | 連到 Remote Control 雲端 session 的資料（`bridgeSessionIds` 和相關欄位）屬於開啟它的帳號：各帳號保留自己的，新複製到別的帳號時不帶過去。0.1.4 以前的版本把它們複製到每個帳號，切換後 app 會報「Previous session is unavailable」；升到 0.1.5 後的第一次同步會在所有帳號一次清掉，需要的 session 再打 `/remote-control` 重開。對話檔（`~/.claude/projects`）也會記下最後一個雲端 session，而且所有帳號共用：`cdswap switch` 會在還指向別帳號的未封存對話檔尾加一行，讓 Remote Control 接回新帳號自己的雲端 session，沒有的話就開新的 |
+| Remote Control | 連到 Remote Control 雲端 session 的資料（`bridgeSessionIds` 和相關欄位）屬於開啟它的帳號：各帳號保留自己的，新複製到別的帳號時不帶過去。0.1.4 以前的版本把它們複製到每個帳號，切換後 app 會報「Previous session is unavailable」；升到 0.1.5 後的第一次同步會在所有帳號一次清掉，需要的 session 再打 `/remote-control` 重開。清掉之後，app 會把舊的雲端副本另外列成一筆筆 session；後續版本會把它們接回原本的 session，側邊欄就不再列出（本機和雲端都不刪任何東西）。每個帳號要先重新用過一次 Remote Control，下一次同步才會接回它的舊連結；太舊、認不出屬於哪個帳號的連結維持原狀。對話檔（`~/.claude/projects`）也會記下最後一個雲端 session，而且所有帳號共用：`cdswap switch` 會在還指向別帳號的未封存對話檔尾加一行，讓 Remote Control 接回新帳號自己的雲端 session，沒有的話就開新的 |
 | 刪除 | 任一帳號刪掉的 session，其他帳號也一起刪並補上刪除標記；但刪除之後又有新對話的，**不動它、列出來讓你決定** |
 | 本機 routine | 逐筆、逐欄位合併；`lastRunAt` 取最晚，避免切換帳號後重複補跑；某帳號刪掉的 routine 各帳號一起刪，但**整張表被清空視為 app 重設**，用上次同步的版本補回 |
 
