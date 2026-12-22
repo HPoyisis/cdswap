@@ -410,7 +410,7 @@ def main():
         before = everything()
         for cmd in (('switch', uid(A)[:8]), ('add', '--new'), ('add',)):
             rc, err = quiet(*cmd)
-            assert rc == 3 and 'no Claude Code login yet' in err and everything() == before and saved_logins() == full, (names, cmd, err)
+            assert rc == 3 and 'no Claude Code login yet' in err and 'sign out inside the app' in err and everything() == before and saved_logins() == full, (names, cmd, err)
         rc, out = run(root, state, 'switch', uid(B)[:8])
         assert rc == 0 and 'nothing to switch' in out and everything() == before, (names, out)
     edit_config(**{'oauth:tokenCacheV3': 'x'})
@@ -418,6 +418,163 @@ def main():
     assert quiet('switch', uid(A)[:8])[0] == 2 and everything() == before, 'a new name for the login cache is an unknown format, not "signed out"'
     login_as(B, 'B')
     edit_config(**{'oauth:tokenCache': 'tc-B', 'oauth:tokenCacheV2': 'tc2-B'})
+    # ── low-severity findings of the Windows retest (2026-12-23) ──
+    idb, last = os.path.join(app, 'IndexedDB'), cas.LOGIN_FILES[1]
+    assert login_state() == on_b
+
+    def leftovers():
+        return [x for t in (app, state) for x in (os.path.join(d, n) for d, ds, fs in os.walk(t) for n in ds + fs) if cas.TMP in x or '.partial' in x]
+
+    def web_held(times, end=0):   # the web cache folder can't be moved away (end=0) or into place (end=1) that many times
+        def f(*move):
+            if move[end] == idb and times:
+                times.pop()
+                raise PermissionError(13, 'held by another program')
+            return real_replace(*move)
+        return f
+    # the web cache is held: the same way back as for the cookie file, and add --new doesn't claim success
+    for cmd in (('switch', uid(A)[:8]), ('add', '--new')):
+        try:
+            cas.replace = web_held([1])
+            rc, err = quiet(*cmd)
+            assert rc == 3 and 'still on' in err and login_state() == on_b and saved_logins() == full and not leftovers(), (cmd, rc, err)
+            cas.replace = web_held([1, 1])
+            rc, err = quiet(*cmd)
+            assert rc == 3 and 'stays closed' in err and cas.signed_out(app) and saved_logins() == full and not leftovers(), (cmd, rc, err)
+        finally:
+            cas.replace = real_replace
+        assert run(root, state, 'switch', uid(B)[:8])[0] == 0 and login_state() == on_b
+    try:
+        cas.replace = web_held([1], end=1)
+        cas.restore_login(app, state, uid(A))
+        raise AssertionError('must fail when the new web cache cannot be moved into place')
+    except OSError:
+        assert open(os.path.join(idb, 'db', 'x'), encoding='utf-8').read() == 'idb-B' and not leftovers(), 'the old web cache is put back'
+    finally:
+        cas.replace = real_replace
+    assert run(root, state, 'switch', uid(B)[:8])[0] == 0 and login_state() == on_b
+    # power loss: every file of a login is on the disk before it is moved into place
+    real_fsync, synced, moved = os.fsync, {}, []
+
+    def fsync(fd):
+        real_fsync(fd)
+        synced[os.fstat(fd).st_ino] = os.fstat(fd).st_size
+
+    def checked(src, dst):
+        if dst != idb + cas.TMP + 'old' and not dst.endswith('.old'):   # not the old ones on their way out
+            for x in [src] if os.path.isfile(src) else [os.path.join(d, n) for d, _, fs in os.walk(src) for n in fs]:
+                assert synced.get(os.stat(x).st_ino) == os.path.getsize(x), f'{x} is moved into place before it is on the disk'
+                moved.append(os.path.basename(x).split(cas.TMP)[0])
+        return real_replace(src, dst)
+    try:
+        os.fsync, cas.replace = fsync, checked
+        assert run(root, state, 'switch', uid(A)[:8])[0] == 0 and login_state() == on_a
+    finally:
+        os.fsync, cas.replace = real_fsync, real_replace
+    assert moved.count('Cookies') == moved.count('x') == 2, f'once into the snapshot, once into the app: {moved}'
+    assert run(root, state, 'switch', uid(B)[:8])[0] == 0 and login_state() == on_b
+    # a saved login that a power loss damaged is not used: nothing happens, and the message says how to repair it
+    good = {f: open(os.path.join(cas.login_dir(state, uid(A)), f), 'rb').read() for f in (last, cas.LOGIN_FILES[0], 'config-keys.json')}
+    for name, data in [(f, d) for f in good for d in (b'', bytes(4096))] + [(cas.LOGIN_FILES[0], on_b[0].join(('{"ownerAccountId": "', '"}')).encode()), (last, b'')]:
+        for f, content in good.items():
+            with open(os.path.join(cas.login_dir(state, uid(A)), f), 'wb') as h:
+                h.write(data if f == name else content)
+        before = {**snap(app), **snap(state)}
+        rc, err = quiet('switch', uid(A)[:8])
+        assert rc == 2 and 'is damaged' in err and 'cdswap add --new' in err and 'No files were written' in err and 'may have been updated' not in err, (rc, err)
+        assert {**snap(app), **snap(state)} == before and login_state() == on_b
+        real_confirm, cas.confirm = cas.confirm, lambda msg: 1 / 0
+        try:
+            with redirect_stderr(io.StringIO()):
+                assert cas.main(['switch', uid(A)[:8], '--root', root, '--state', state, '--no-app']) == 2, 'found before asking, so also before the app is quit'
+        finally:
+            cas.confirm = real_confirm
+        edit_config()   # signed out, and the only way back to this account is a damaged snapshot
+        with open(opsp, 'w', encoding='utf-8') as f:
+            json.dump({'ownerAccountId': uid(A)}, f)
+        cookies()
+        before = {**snap(app), **snap(state)}
+        assert quiet('switch', uid(A)[:8])[0] == 2 and {**snap(app), **snap(state)} == before, 'found before the sync'
+        login_as(B, 'B')
+        try:
+            cas.restore_login(app, state, uid(A))
+            raise AssertionError('a damaged login must not be restored')
+        except cas.FormatError:
+            assert login_state() == on_b
+    cas.ZH = True
+    try:
+        assert '存好的登入壞了' in quiet('switch', uid(A)[:8])[1]
+    finally:
+        cas.ZH = False
+    assert run(root, state, 'add', '--new')[0] == 0   # do what the message says
+    rc, err = quiet('add')
+    assert rc == 3 and 'no account is signed in' in err and saved_logins()[os.path.join(cas.login_dir(state, uid(B)), last)] == 'cookie-B', err
+    login_as(A, 'A')
+    edit_config()   # signed in again, tokens still to come: it is on that account, so don't ask for the repair again
+    cookies('sessionKey')
+    rc, out = run(root, state, 'switch', uid(A)[:8])
+    assert rc == 0 and 'nothing to switch' in out, out
+    login_as(A, 'A')
+    # the app's own cookie file lost its content: the good snapshot is not replaced with it
+    assert run(root, state, 'add')[0] == 0 and saved_logins() == full
+    for data in (b'', bytes(4096)):
+        with open(ck, 'wb') as f:
+            f.write(data)
+        before = snap(app)
+        for cmd in (('switch', uid(B)[:8]), ('add',), ('add', '--new')):
+            rc, err = quiet(*cmd)
+            assert rc == 2 and 'cookie file has no content' in err and snap(app) == before and saved_logins() == full, (cmd, err)
+    login_as(A, 'A')
+    assert run(root, state, 'switch', uid(B)[:8])[0] == 0 and login_state() == on_b and saved_logins() == full, 'repaired'
+    # one of the app's two login records can't be read: name it and stop, no traceback
+    for p in (conf, opsp):
+        with open(p, 'rb') as f:
+            good = f.read()
+        for data in (good[:-5], b'', bytes(50), b'[]'):
+            with open(p, 'wb') as f:
+                f.write(data)
+            before = everything()
+            for cmd in (('switch', uid(A)[:8]), ('switch', uid(B)[:8]), ('add',), ('add', '--new')):
+                rc, err = quiet(*cmd)
+                assert rc == 2 and p in err and 'Open the app once' in err and everything() == before and saved_logins() == full, (cmd, data, rc, err)
+        with open(p, 'wb') as f:
+            f.write(good)
+    # "already on" only when both records name that account
+    edit_config(lastKnownAccountUuid=uid(A))
+    cookies('sessionKey')
+    before = everything()
+    rc, err = quiet('switch', uid(B)[:8])
+    assert rc == 3 and 'no Claude Code login yet' in err and everything() == before, (rc, err)
+    login_as(B, 'B')
+    assert login_state() == on_b
+    # the disk is full at any point: the reason is shown, no temporary file with login data stays, and both logins still work
+    for n in range(100):
+        left = [None] * n
+
+        def full_at(fd):
+            if not left:
+                left.append(None)   # only once
+                left.extend([None] * 1000)
+                raise OSError(28, 'No space left on device')
+            left.pop()
+            real_fsync(fd)
+        try:
+            os.fsync = full_at
+            rc, err = quiet('switch', uid(A)[:8])
+        finally:
+            os.fsync = real_fsync
+        assert not leftovers() and saved_logins() == full, (n, leftovers())
+        if rc == 0:
+            break
+        assert rc == 3 and 'No space left' in err and login_state() == on_b, (n, rc, err)
+    assert n > 8 and login_state() == on_a, f'every write of a switch was tried: {n}'
+    # read-only files left by a killed run don't block the next one
+    os.makedirs(idb + cas.TMP)
+    for x in (os.path.join(app, cas.TMP + 'config.json'), ck + cas.TMP, os.path.join(idb + cas.TMP, 'x')):
+        with open(x, 'w', encoding='utf-8') as f:
+            f.write('left by a killed run')
+        os.chmod(x, 0o444)
+    assert run(root, state, 'switch', uid(B)[:8])[0] == 0 and login_state() == on_b and saved_logins() == full and not leftovers()
     # ── a write that fails: say what happened instead of a traceback, and which backup undoes it ──
     session(root, B, '99999999', time.time(), title='w')
     real_atomic = cas.atomic_write
@@ -1097,6 +1254,7 @@ def main():
         for k in ('WIN', 'APP_EXE_DIR', 'WIN_APP_ID', 'MSIX_DATA', 'DEFAULT_ROOT'):
             vars(cas).pop(k, None)
         vars(cas).update(had)
+    shutil.rmtree(tmp, ignore_errors=True)   # kept when a check fails
     print('cdswap self-test: all passed')
 
 

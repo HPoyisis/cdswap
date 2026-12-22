@@ -146,6 +146,10 @@ class FormatError(Exception):
     """An app file isn't in the expected format (the app may have been updated): always stop and write nothing."""
 
 
+class Damaged(FormatError):
+    """A login file can't be read at all; the message says how to get a good one back."""
+
+
 def read_json(path):
     with open(path, 'rb') as f:
         raw = f.read()
@@ -669,6 +673,43 @@ def has_login(state_dir, acct):
     return os.path.isfile(os.path.join(login_dir(state_dir, acct), 'config-keys.json'))
 
 
+def app_json(app_dir, name):
+    """One of the app's own two login records."""
+    p = os.path.join(app_dir, name)
+    try:
+        d = read_json(p)[1]
+    except ValueError:
+        d = None
+    if not isinstance(d, dict):
+        raise Damaged(t(f"{p} can't be read (it isn't valid JSON). Open the app once so that it writes the file again, then run the same command again",
+                        f'{p} 讀不了（不是正確的 JSON）。請開一次 app 讓它重新寫這個檔，再執行同一個指令'))
+    return d
+
+
+def blank(p):
+    """After a power loss, a file that hadn't reached the disk yet can be empty or all zeros."""
+    if not os.path.exists(p):
+        return False
+    with open(p, 'rb') as f:
+        return not f.read(16).strip(b'\0')
+
+
+def check_login(state_dir, acct):
+    """A saved login must still be what save_login() accepted. The app would otherwise just be signed out, or left with a broken file."""
+    d = login_dir(state_dir, acct)
+    try:
+        ok = (read_json(os.path.join(d, LOGIN_FILES[0]))[1]['ownerAccountId'] == acct
+              and isinstance(read_json(os.path.join(d, 'config-keys.json'))[1]['oauth:tokenCacheV2'], str)
+              and not blank(os.path.join(d, LOGIN_FILES[1])))
+    except (FileNotFoundError, ValueError, KeyError, TypeError):
+        ok = False
+    if not ok:
+        raise Damaged(t(f'the saved login of {acct[:8]} is damaged (a file in it is missing or has no content, e.g. after a power loss). '
+                        'Signing in to that account once in the app fixes it: run cdswap add --new, then sign in to it',
+                        f'{acct[:8]} 存好的登入壞了（裡面有檔案不見或沒有內容，例如存檔後突然斷電）。'
+                        '在 app 重新登入這個帳號一次就會修好：先跑 cdswap add --new，再登入它'))
+
+
 def has_tokens(app_dir):
     """config.json holds a login cache. A new name for it ('oauth:tokenCacheV3') counts too: save_login() then stops at the unknown format."""
     try:
@@ -683,7 +724,7 @@ def signed_out(app_dir):
     So ask what the app asks: is there a session cookie? Only cookie names are read. Call this with the app closed (Windows locks the file)."""
     if has_tokens(app_dir):
         return False
-    if not read_json(os.path.join(app_dir, 'config.json'))[1].get('lastKnownAccountUuid'):
+    if not app_json(app_dir, 'config.json').get('lastKnownAccountUuid'):
         return True
     p = os.path.join(app_dir, LOGIN_FILES[1])
     if not os.path.exists(p):
@@ -704,67 +745,88 @@ def mend_login(state_dir, acct):
 
 
 def save_login(app_dir, state_dir, acct):
-    _, ops = read_json(os.path.join(app_dir, 'cowork-enabled-cli-ops.json'))
+    ops = app_json(app_dir, 'cowork-enabled-cli-ops.json')
     if not acct or ops.get('ownerAccountId') != acct:
         raise FormatError(t(f'the app is signed in to {str(ops.get("ownerAccountId"))[:8]}, not {str(acct)[:8]}; not saving a login snapshot',
                             f'目前登入的是 {str(ops.get("ownerAccountId"))[:8]}，不是 {str(acct)[:8]}，不存登入快照'))
-    _, cfg = read_json(os.path.join(app_dir, 'config.json'))
+    cfg = app_json(app_dir, 'config.json')
     if not has_tokens(app_dir):
         raise RuntimeError(t(f'the app is signed in to {acct[:8]} but has no Claude Code login yet, so there is nothing complete to save. '
-                             'Open its Code tab once, then run the same command again (if it shows the sign-in screen, sign in first)',
+                             'Open its Code tab once, then run the same command again (if it shows the sign-in screen, sign in first). '
+                             "If this account can't get one, sign out inside the app, then run the command again",
                              f'app 已登入 {acct[:8]}，但還沒拿到 Claude Code 的登入憑證，存下來也不完整。'
-                             '請在 app 開一次 Code 分頁，再執行同一個指令（如果停在登入畫面，請先登入）'))
-    if not isinstance(cfg, dict) or not isinstance(cfg.get('oauth:tokenCacheV2'), str):
+                             '請在 app 開一次 Code 分頁，再執行同一個指令（如果停在登入畫面，請先登入）。'
+                             '如果這個帳號拿不到憑證，就在 app 裡登出，再執行一次指令'))
+    if not isinstance(cfg.get('oauth:tokenCacheV2'), str):
         raise FormatError(t('no login cache found in config.json (the app may have been updated)', 'config.json 找不到登入快取（app 可能改版）'))
     if cfg.get('lastKnownAccountUuid') != acct:   # the two account records disagree = unknown state; never save someone else's login as this account's
         raise FormatError(t(f'config.json records {str(cfg.get("lastKnownAccountUuid"))[:8]}, not {acct[:8]}; not saving a login snapshot',
                             f'config.json 記的是 {str(cfg.get("lastKnownAccountUuid"))[:8]}、不是 {acct[:8]}，不存登入快照'))
+    if blank(os.path.join(app_dir, LOGIN_FILES[1])):   # keep the previous snapshot, which may still be good
+        raise Damaged(t("the app's cookie file has no content (e.g. after a power loss), so there is no login to save. "
+                        'Open the app, sign in if it asks, then run the same command again',
+                        'app 的 cookie 檔沒有內容（例如突然斷電），沒有登入可以存。請開啟 app，需要的話重新登入，再執行同一個指令'))
     mend_login(state_dir, acct)
     final = login_dir(state_dir, acct)
-    part = final + '.partial'
-    shutil.rmtree(part, ignore_errors=True)
-    os.makedirs(part, mode=0o700)
-    atomic_write(os.path.join(part, 'config-keys.json'), dumps({k: cfg[k] for k in LOGIN_KEYS if k in cfg}), 0o600)
-    for f in LOGIN_FILES:
-        if os.path.exists(os.path.join(app_dir, f)):
-            os.makedirs(os.path.dirname(os.path.join(part, f)), exist_ok=True)   # Windows: Network\Cookies
-            shutil.copy2(os.path.join(app_dir, f), os.path.join(part, f))
-    for d in LOGIN_DIRS:
-        if os.path.isdir(os.path.join(app_dir, d)):
-            shutil.copytree(os.path.join(app_dir, d), os.path.join(part, d))
     old = final + '.old'   # keep the previous snapshot until the new one is in place
+    with temporary(final + '.partial') as part:
+        os.makedirs(part, mode=0o700)
+        atomic_write(os.path.join(part, 'config-keys.json'), dumps({k: cfg[k] for k in LOGIN_KEYS if k in cfg}), 0o600)
+        for f in LOGIN_FILES:
+            if os.path.exists(os.path.join(app_dir, f)):
+                os.makedirs(os.path.dirname(os.path.join(part, f)), exist_ok=True)   # Windows: Network\Cookies
+                copy(os.path.join(app_dir, f), os.path.join(part, f))
+        for d in LOGIN_DIRS:
+            if os.path.isdir(os.path.join(app_dir, d)):
+                shutil.copytree(os.path.join(app_dir, d), os.path.join(part, d), copy_function=copy)
+        shutil.rmtree(old, ignore_errors=True)
+        try:
+            if os.path.isdir(final):
+                replace(final, old)
+            replace(part, final)
+        except OSError:
+            mend_login(state_dir, acct)
+            raise
     shutil.rmtree(old, ignore_errors=True)
-    try:
-        if os.path.isdir(final):
-            replace(final, old)
-        replace(part, final)
-    except OSError:
-        mend_login(state_dir, acct)
-        shutil.rmtree(part, ignore_errors=True)
-        raise
-    shutil.rmtree(old, ignore_errors=True)
+
+
+def swap_dir(d, new=None):
+    """Put the folder `new` in place of d, or nothing. A file held by another program makes the move fail; d then stays as it was."""
+    with temporary(d + TMP + 'old') as old:
+        if os.path.isdir(d):
+            replace(d, old)
+        if new:
+            try:
+                replace(new, d)
+            except BaseException:
+                with contextlib.suppress(OSError):
+                    replace(old, d)
+                raise
 
 
 def restore_login(app_dir, state_dir, acct):
     """Sign the app out in config.json first and write the new login there last: if this stops halfway (another program holds
     the cookie file, the disk is full), the mix counts as signed_out() and is never saved as somebody's login."""
+    check_login(state_dir, acct)
     src = login_dir(state_dir, acct)
     _, keys = read_json(os.path.join(src, 'config-keys.json'))
     cp = os.path.join(app_dir, 'config.json')
-    _, cfg = read_json(cp)
+    cfg = app_json(app_dir, 'config.json')
     mode = os.stat(cp).st_mode & 0o777
     atomic_write(cp, dumps({k: v for k, v in cfg.items() if k not in LOGIN_KEYS}, indent='\t'), mode)
     for dn in LOGIN_DIRS:
         s, d = os.path.join(src, dn), os.path.join(app_dir, dn)
         if os.path.isdir(s):
-            shutil.rmtree(d, ignore_errors=True)
-            shutil.copytree(s, d)
+            with temporary(d + TMP) as new:
+                shutil.copytree(s, new, copy_function=copy)
+                swap_dir(d, new)
     for f in reversed(LOGIN_FILES):   # the first one names the account: until the rest is in place, current_account() stays the old one
         s, d = os.path.join(src, f), os.path.join(app_dir, f)
         if os.path.exists(s):
             os.makedirs(os.path.dirname(d), exist_ok=True)
-            shutil.copy2(s, d + TMP)
-            replace(d + TMP, d)
+            with temporary(d + TMP) as new:
+                copy(s, new)
+                replace(new, d)
         elif os.path.exists(d):
             os.remove(d)
     for k in LOGIN_KEYS:
@@ -779,7 +841,7 @@ def logout_app(app_dir):
     """When the target account has no snapshot yet: sign the app out (the current account's snapshot is already saved),
     so it reopens on the sign-in screen."""
     cp = os.path.join(app_dir, 'config.json')
-    _, cfg = read_json(cp)
+    cfg = app_json(app_dir, 'config.json')
     for k in LOGIN_KEYS:
         cfg.pop(k, None)
     atomic_write(cp, dumps(cfg, indent='\t'), os.stat(cp).st_mode & 0o777)
@@ -787,7 +849,7 @@ def logout_app(app_dir):
         if f != 'cowork-enabled-cli-ops.json' and os.path.exists(os.path.join(app_dir, f)):   # the app updates the ops file itself on sign-in
             os.remove(os.path.join(app_dir, f))
     for dn in LOGIN_DIRS:
-        shutil.rmtree(os.path.join(app_dir, dn), ignore_errors=True)
+        swap_dir(os.path.join(app_dir, dn))
 
 
 def swap_login(app_dir, state_dir, target, saved):
@@ -1082,16 +1144,48 @@ def apply(root, state_dir, writes, removes, new_state):
     return bid
 
 
+def discard(path):
+    """Delete a temporary file or folder, as far as possible. Windows doesn't delete read-only files, so make them writable first."""
+    for p in [path] + [os.path.join(d, f) for d, _, fs in os.walk(path) for f in fs]:
+        with contextlib.suppress(OSError):
+            os.chmod(p, 0o700)
+    if os.path.isdir(path):
+        shutil.rmtree(path, ignore_errors=True)
+    else:
+        with contextlib.suppress(OSError):
+            os.remove(path)
+
+
+@contextlib.contextmanager
+def temporary(path):
+    """A temporary file or folder that the block moves into place. One left by a killed run must not block this one, and after a
+    failure none stays behind (it may hold a login)."""
+    discard(path)
+    try:
+        yield path
+    finally:
+        discard(path)
+
+
+def copy(src, dst):
+    """shutil.copy2, but the data is on the disk when it returns: a power loss right after a rename could leave a file of zeros."""
+    with open(src, 'rb') as s, open(dst, 'wb') as d:
+        shutil.copyfileobj(s, d)
+        d.flush()
+        os.fsync(d.fileno())
+    shutil.copystat(src, dst)
+
+
 def atomic_write(path, body, mode, mtime_ns=None):
-    tmp = os.path.join(os.path.dirname(path), TMP + os.path.basename(path))
-    with open(tmp, 'wb') as f:
-        f.write(body)
-        f.flush()
-        os.fsync(f.fileno())
-    os.chmod(tmp, mode)
-    if mtime_ns:
-        os.utime(tmp, ns=(mtime_ns, mtime_ns))
-    replace(tmp, path)
+    with temporary(os.path.join(os.path.dirname(path), TMP + os.path.basename(path))) as tmp:
+        with open(tmp, 'wb') as f:
+            f.write(body)
+            f.flush()
+            os.fsync(f.fileno())
+        os.chmod(tmp, mode)
+        if mtime_ns:
+            os.utime(tmp, ns=(mtime_ns, mtime_ns))
+        replace(tmp, path)
 
 
 def replace(src, dst):
@@ -1593,7 +1687,9 @@ def main(argv=None):
                 if not do_quit():
                     return 3
             app_dir, cur = os.path.dirname(root), current_account(root)
-            out = bool(args.new) and signed_out(app_dir)
+            out = signed_out(app_dir)
+            if out and not args.new:
+                raise RuntimeError(t('no account is signed in to the app, so there is no login to save', 'app 目前沒有登入的帳號，沒有登入可以存'))
             if out:
                 print(t('▸ No account is signed in to the app; nothing to save', '▸ app 目前沒有登入的帳號，不用存'), flush=True)
             else:
@@ -1618,11 +1714,14 @@ def main(argv=None):
             target, n, email = resolve_target(root, args.state, args.backup_id)
             app_dir, cur = os.path.dirname(root), current_account(root)
             if target == cur and has_tokens(app_dir):
+                app_json(app_dir, 'config.json')   # has_tokens() also says yes when it can't be read
                 print(t(f'The app is already on {n}: {email}; nothing to switch.', f'app 目前就是 {n}: {email}，不用切。'))
                 link_cli(args.state, n)
                 return 0
             mend_login(args.state, target)
             known = has_login(args.state, target)
+            if known and target != cur:
+                check_login(args.state, target)   # before the app is quit; restore_login() checks too, but by then the sessions are synced
             if not args.yes and not confirm(
                     t(f'Switch Claude Desktop to {n}: {email}?', f'切換 Claude app 到 {n}: {email}？')
                     + (t(' The app will be quit first (running sessions will be interrupted) and reopened when done.',
@@ -1637,10 +1736,12 @@ def main(argv=None):
                     return 3
             cur = current_account(root)
             out = signed_out(app_dir)   # only now: the cookie file can be read once the app is closed
-            if target == cur and not out:
+            if target == cur and not out and app_json(app_dir, 'config.json').get('lastKnownAccountUuid') == cur:   # else save_login() stops
                 print(t(f'The app is already on {n}: {email}; nothing to switch.', f'app 目前就是 {n}: {email}，不用切。'))
                 link_cli(args.state, n)
                 return 0
+            if known:
+                check_login(args.state, target)
             if not out:
                 print(t(f'▸ Saving the login of the current account {str(cur)[:8]}…', f'▸ 存下目前帳號 {str(cur)[:8]} 的登入…'), flush=True)
                 save_login(app_dir, args.state, cur)
@@ -1702,6 +1803,9 @@ def main(argv=None):
         bid = apply(root, args.state, p['writes'], p['removes'], p['state'])
         print(t(f'Done. Backup id {bid} (to undo, run: cdswap restore {bid})', f'完成。備份編號 {bid}（要退回就跑：cdswap restore {bid}）'))
         return 0
+    except Damaged as e:
+        print(t(f'Stopped: {e}\nNo files were written.', f'停手：{e}\n沒有寫入任何檔。'), file=sys.stderr)
+        return 2
     except FormatError as e:
         print(t(f'Stopped: {e}\nNo files were written. The app may have been updated; its new format must be checked before this tool is updated.',
                 f'停手：{e}\n沒有寫入任何檔。app 可能改版了，要先確認新格式再更新本工具。'), file=sys.stderr)

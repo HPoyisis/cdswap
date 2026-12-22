@@ -115,7 +115,7 @@ Exit codes: `0` success; `1` cancelled, another cdswap is running, or a usage pr
 - **Adding a new account**: `cdswap add --new` (UI: Add account… → Sign in a new account…). After signing in, open the Code tab once in that account so the app records it. The next sync fills in all sessions. Also run `cswap add` for it in the terminal so the numbers match; otherwise switch to it by UUID prefix, for example `cdswap switch 1a2b3c4d`.
 - **Do not use the app's own "Sign out"**: it tells the server to invalidate that login, so the saved snapshot stops working and you will have to sign in again (observed 2026-10-15). cdswap signs out locally by removing files, which does not invalidate the login on the server.
 - Before saving a snapshot cdswap checks that the two places where the app records the current account agree; if they don't, it stops instead of saving the wrong snapshot.
-- If a snapshot has expired, the app asks you to sign in again. Nothing breaks.
+- If a snapshot has expired, the app asks you to sign in again. Nothing breaks. If a power loss damaged one, cdswap says so and doesn't use it; signing in to that account once repairs it.
 - Switching accounts inside the app yourself is fine; the full-screen UI re-reads the signed-in account on every poll.
 - After a switch, the first message you send in a session synced from another account may stop at "This session belongs to another account" and ask which account to use. Choose to continue and the session works as usual.
 
