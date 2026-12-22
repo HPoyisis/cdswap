@@ -1345,6 +1345,18 @@ def main():
                 p = cas.plan_now(r, sd)
                 assert not p['writes'] and not p['notes'], (second, backed, stop, p['notes'])
 
+    # B had opened its copy, so the app marked it as detached, and the clearing (or 0.1.4) took that one: it comes back without the mark
+    r, sd, of = phone('phone-detached', '0.1.6')
+    st = cas.load_state(sd)
+    cas.save_state(sd, {**st, 'old_spawns': {k: {**v, 'detachedAt': 5} for k, v in cas.cleared_links(sd, tuple(cas.backups(sd)))[1].items()}})
+    assert run(r, sd)[0] == 0 and of(A, '11111111') == phone1, of(A, '11111111')
+    r, sd, of = phone('phone-detached2', '0.1.6', known=False)
+    for b in cas.backups(sd):
+        shutil.rmtree(os.path.join(sd, 'backups', b))
+    session(r, A, '55555555', t0 + 9, title='phone 1', createdAt=later(), lastActivityAt=900,
+            bridgeSessionIds=['cse_01AAAAp1'], remoteControlSpawn={**spawn('cse_01AAAAp1'), 'detachedAt': 5})
+    assert run(r, sd, 'sync', '--relink')[0] == 0 and of(A, '11111111') == phone1, of(A, '11111111')
+
     # what the account set itself since the clearing stays when the marker comes back
     r, sd, of = phone('phone-own', '0.1.6')
     mine = {'remoteControlUserEnabled': False, 'cloudSpawnedTasks': ['t'], 'envScopeId': 'e'}
@@ -1391,6 +1403,31 @@ def main():
     r, sd, of = phone('phone-clear', known=False)
     rc, out = run(r, sd)
     assert rc == 0 and not of(A, '11111111') and cas.load_state(sd)['old_spawns'] == {S['11111111']: spawn('cse_01AAAAp1'), S['22222222']: spawn('cse_01AAAAp2')}
+    # the first sync after 0.1.4 stops halfway or is restored, then runs again: a session made since 0.1.4's last sync still keeps its links
+    for how in ('stopped', 'restored'):
+        r, sd, of = phone('phone-again' + how, known=False)
+        session(r, A, '00000000', t0, title='new', createdAt=later(), lastActivityAt=100, **new)
+        if how == 'restored':
+            cas.save_state(sd, {**cas.load_state(sd), 'synced_at': time.time() - 60})
+            session(r, A, '00000000', t0, title='new', createdAt=int(time.time() * 1000) - 30000, lastActivityAt=100, **new)
+            assert run(r, sd)[0] == 0 and of(A, '00000000') == new and run(r, sd, 'restore')[0] == 0
+        else:
+            real, left = cas.atomic_write, [1]
+
+            def stops(p_, *a):
+                if os.path.basename(p_).startswith('local_'):
+                    left[0] -= 1
+                    if left[0] < 0:
+                        raise OSError('held by another program')
+                return real(p_, *a)
+            cas.atomic_write = stops
+            try:
+                with redirect_stderr(io.StringIO()):
+                    assert run(r, sd)[0] == 3 and get(r, B, f'local_{uid("00000000")}.json')
+            finally:
+                cas.atomic_write = real
+        assert run(r, sd)[0] == 0 and of(A, '00000000') == new and not of(B, '00000000'), (how, of(A, '00000000'))
+
     # made after the last sync by its date, but in both accounts: the clock was wrong, so nobody knows whose the links are
     r, sd, of = phone('phone-clock', known=False)
     for x in (A, B):

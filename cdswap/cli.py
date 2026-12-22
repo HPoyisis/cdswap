@@ -455,7 +455,8 @@ def plan(root, state, relink=False):
     cleared = set()
     for sid in sorted(live) if reset_remote else []:
         copies = copies_of(sid)
-        if len(copies) == 1 and born(sid) > state.get('synced_at', float('inf')) * 1000:
+        linked = sum(any(k in c['data'] for k in REMOTE_LOCAL) for c in copies.values())   # an interrupted sync may have made copies without links
+        if linked == 1 and born(sid) > state.get('synced_at', float('inf')) * 1000:
             continue   # made since the last sync: 0.1.4 never copied it, so its links are that account's own
         if any(k in c['data'] for c in copies.values() for k in REMOTE_LOCAL):
             cleared.add(sid)
@@ -512,7 +513,9 @@ def plan(root, state, relink=False):
             if (others or newer) and not relink:
                 split.append(sid)
                 continue
-            give[a][sid] = d.get(SPAWN) or (old_spawns[sid] if x == mine else remote(a, others[0])[SPAWN])
+            # The app marks a copy that another account opened as detached, never takes that back, and then delivers nothing to it
+            give[a][sid] = {k: v for k, v in (d.get(SPAWN) or (old_spawns[sid] if x == mine else remote(a, others[0])[SPAWN])).items()
+                            if k != 'detachedAt'}
             drop[a].update(dict.fromkeys(others + [sid] * newer, x))
             holds[a][x] = [sid]
     moved = {a: {x for sid, x in drop[a].items() if sid not in give[a]} for a in accts}
@@ -608,9 +611,9 @@ def plan(root, state, relink=False):
     if split:
         titles = [next(final[a][sid].get('title') for a in accts if sid in final[a]) or sid for sid in dict.fromkeys(split)]
         names = ', '.join(f'"{x[:40]}"' for x in titles)
-        notes.append(t(f'Remote Control: messages from the phone or claude.ai for {names} now go to another session. '
+        notes.append(t(f'Remote Control: messages from the phone or claude.ai no longer reach {names}; the app puts them in another session. '
                        'To send them to the original again, run: cdswap sync --relink (nothing is deleted)',
-                       f'Remote Control：手機或 claude.ai 傳給 {names} 的訊息，現在會送到另一個 session。'
+                       f'Remote Control：手機或 claude.ai 的訊息現在到不了 {names}，app 會放到另一個 session。'
                        '要讓訊息回到原本的 session，請跑：cdswap sync --relink（不會刪除任何東西）'))
     if relinked:
         notes.append(t(f'Remote Control: linked {relinked} old cloud copies to their sessions again, so the app stops listing them separately',
@@ -1242,7 +1245,7 @@ def apply(root, state_dir, writes, removes, new_state):
         atomic_write(path, body, mode, mtime_ns)
     for path in removes:
         os.remove(path)
-    atomic_write(sp, dumps(dict(new_state, synced_at=time.time())), 0o600)
+    atomic_write(sp, dumps({'synced_at': time.time(), **new_state}), 0o600)
 
     for b in backups(state_dir)[:-KEEP_BACKUPS]:
         shutil.rmtree(os.path.join(bd, b))
@@ -1409,7 +1412,7 @@ def confirm(msg):
 
 
 def save_state(state_dir, new_state):
-    atomic_write(os.path.join(state_dir, 'state.json'), dumps(dict(new_state, synced_at=time.time())), 0o600)
+    atomic_write(os.path.join(state_dir, 'state.json'), dumps({'synced_at': time.time(), **new_state}), 0o600)
 
 
 def load_state(state_dir):
