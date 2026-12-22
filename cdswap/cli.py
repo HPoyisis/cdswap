@@ -308,11 +308,11 @@ def plan(root, state):
     accts = {a: load_account(d, pool) for a, d in homes.items()}
     writes, removes, conflicts, notes = [], [], [], []   # writes: (path, bytes, mode, mtime_ns or None)
     count = {'new': 0, 'upd': 0, 'del': 0, 'arch': 0, 'sched': 0}
-    # The source of truth for pins is the app's web layer and it follows the account: after a switch the app pushes that
-    # account's old pins back into isStarred (seen in the 10-15 log), which looks exactly like a user change. So only trust
-    # pin changes from the account that has run /cdswap-groups since the switch (pins_ok).
-    pins_ok, pins_held = state.get('pins_ok'), {}
-    new_state = {'version': STATE_VERSION, 'homes': {a: os.path.basename(d) for a, d in homes.items()}, 'pins_ok': pins_ok,
+    # The app reads pins straight from isStarred, but the first time an account opens in a current app version, the app also
+    # copies that account's old pins from its former store into isStarred (once per account, seen 2026-12-19 and 12-22). That
+    # looks exactly like a user change, so only trust pin changes from accounts that have run /cdswap-groups once (pins_ok).
+    pins_ok, pins_held = pins_trusted(state), {}
+    new_state = {'version': STATE_VERSION, 'homes': {a: os.path.basename(d) for a, d in homes.items()}, 'pins_ok': sorted(pins_ok),
                  'remote_local': True}
     # Before 0.1.5 the REMOTE_LOCAL fields were copied to every account, so no copy shows which account owns its IDs:
     # clear them once in every account, after which each account keeps its own
@@ -356,8 +356,8 @@ def plan(root, state):
             for f in STATE_FIELDS:
                 chg = {a: c for a, c in copies.items() if c['data'].get(f) != base.get(f)}
                 if f == 'isStarred':
-                    held = {a for a in chg if a != pins_ok}
-                    chg = {a: c for a, c in chg.items() if a == pins_ok}
+                    held = {a for a in chg if a not in pins_ok}
+                    chg = {a: c for a, c in chg.items() if a in pins_ok}
                 src = max(chg.values(), key=lambda c: c['mtime_ns'])['data'] if chg else base
                 if f in src:
                     merged[f] = src[f]
@@ -402,10 +402,10 @@ def plan(root, state):
                        f'Remote Control：一次清掉 {cleared} 個 session 在所有帳號的雲端連結。舊版把它們複製到每個帳號，'
                        '已經分不出屬於哪個帳號；需要的 session 再打 /remote-control 重開'))
     for a, n in pins_held.items():
-        notes.append(t(f"pins: account {a[:8]} hasn't run /cdswap-groups in the app since the switch, so its {n} pin change(s)"
-                       ' are not synced yet (most likely old pins the app brought back; they will be used once it has run)',
-                       f'釘選：帳號 {a[:8]} 切過來後還沒在 app 跑 /cdswap-groups，它的 {n} 個釘選變動先不同步'
-                       '（多半是 app 帶回的舊釘選；跑過之後再同步就會採用）'))
+        notes.append(t(f"pins: account {a[:8]} hasn't run /cdswap-groups in the app yet, so its {n} pin change(s) are not synced"
+                       ' (most likely old pins the app brought back). Run it once in that account and they will be used',
+                       f'釘選：帳號 {a[:8]} 還沒在 app 跑過 /cdswap-groups，它的 {n} 個釘選變動先不同步'
+                       '（多半是 app 帶回的舊釘選）；在那個帳號跑過一次之後就會採用'))
 
     for a, A in accts.items():
         want ={sid for sid, d in final[a].items() if d.get('isArchived')}
@@ -840,6 +840,12 @@ def load_state(state_dir):
     return read_json(sp)[1] if os.path.exists(sp) else {}
 
 
+def pins_trusted(state):
+    """Accounts whose pin changes are synced. Up to 0.1.5 pins_ok held one account (or None) instead of a list."""
+    v = state.get('pins_ok') or []
+    return {v} if isinstance(v, str) else set(v)
+
+
 HELP = t("""usage: cdswap <command> [args] [options]
 
 Multi-account sync for Claude Desktop (account numbers match cswap)
@@ -1042,6 +1048,7 @@ def main(argv=None):
     ap.add_argument('--json', action='store_true')
     ap.add_argument('--new', action='store_true')
     ap.add_argument('--applied', action='store_true')
+    ap.add_argument('--applying', action='store_true')
     ap.add_argument('-y', '--yes', action='store_true')
     ap.add_argument('--no-app', action='store_true')
     ap.add_argument('--root', default=DEFAULT_ROOT)
@@ -1077,7 +1084,9 @@ def main(argv=None):
         except FormatError as e:
             print(t(f'Stopped: {e}', f'停手：{e}'), file=sys.stderr)
             return 2
-    if args.command == 'groups' and args.applied:   # /cdswap-groups reports back after applying pins: from now on this account's pin changes are trusted
+    # Reported by /cdswap-groups: --applying before it moves sessions (moving a pinned session unpins it, so an interrupted run
+    # must not spread those unpins), --applied once the pins are back: from then on this account's pin changes are trusted
+    if args.command == 'groups' and (args.applied or args.applying):
         cur = current_account(root)
         with open(os.path.join(args.state, 'lock'), 'w') as lk:
             try:
@@ -1088,8 +1097,12 @@ def main(argv=None):
             if not cur or not st:
                 raise SystemExit(t("Can't tell which account Claude Desktop is signed in to, or nothing has been synced yet.",
                                    '看不出 app 目前登入哪個帳號，或還沒同步過。'))
-            st['pins_ok'] = cur
+            st['pins_ok'] = sorted(pins_trusted(st) | {cur} if args.applied else pins_trusted(st) - {cur})
             atomic_write(os.path.join(args.state, 'state.json'), dumps(st), 0o600)
+        if not args.applied:
+            print(t(f"Recorded: groups and pins are being applied in account {cur[:8]}; its pin changes are not synced until that is done.",
+                    f'已記下：帳號 {cur[:8]} 正在套用分組與釘選，完成前它的釘選變動先不同步。'))
+            return 0
         print(t(f"Recorded: account {cur[:8]}'s pins now match the template; from now on its pin changes sync to the other accounts.",
                 f'已記下：帳號 {cur[:8]} 的釘選已對齊範本，之後它的釘選變動會同步到其他帳號。'))
         return 0
@@ -1219,7 +1232,6 @@ def main(argv=None):
             save_login(app_dir, args.state, cur)
             print(t('▸ Syncing sessions, archive, routines…', '▸ 同步 session、封存、routine…'), flush=True)
             p = plan(root, load_state(args.state))
-            p['state']['pins_ok'] = None   # the target account's app brings back its own old pins: don't trust its pin changes until /cdswap-groups has run
             report(p)
             if p['writes'] or p['removes']:
                 bid = apply(root, args.state, p['writes'], p['removes'], p['state'])

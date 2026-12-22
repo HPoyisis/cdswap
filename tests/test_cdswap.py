@@ -284,8 +284,9 @@ def main():
         cas.ZH = False
     cas.CSWAP, cas.cswap_accounts = 'cswap', real_cs
 
-    # ── pins: after a switch the app pushes that account's old pins back into isStarred; not trusted until /cdswap-groups (groups --applied) has run ──
-    assert cas.load_state(state)['pins_ok'] is None, 'reset after a switch: the target account is not aligned yet'
+    # ── pins: the app brings an account's old pins back into isStarred; not trusted until /cdswap-groups (groups --applied) has run once in that account ──
+    assert cas.load_state(state)['pins_ok'] == [], 'no account is aligned yet'
+    assert cas.pins_trusted({'pins_ok': None}) == cas.pins_trusted({}) == set() and cas.pins_trusted({'pins_ok': 'x'}) == {'x'}, 'states written up to 0.1.5'
     P1, P2 = f'local_{uid("a1a1a1a1")}', f'local_{uid("a2a2a2a2")}'
     session(root, A, 'a1a1a1a1', time.time(), title='釘選1', lastActivityAt=500, isStarred=True)
     session(root, A, 'a2a2a2a2', time.time(), title='釘選2', lastActivityAt=500)
@@ -304,10 +305,21 @@ def main():
     g = json.loads(run(root, state, 'groups', '--json')[1])
     assert P1 in g['pinned'] and [x['session'] for x in g['unpin_candidates']] == [P2], g
     assert P2 in g['pinned_now'] and P1 not in g['pinned_now'], 'record what this account has pinned now, before grouping'
-    assert run(root, state, 'groups', '--applied')[0] == 0 and cas.load_state(state)['pins_ok'] == uid(B)
+    assert run(root, state, 'groups', '--applied')[0] == 0 and cas.load_state(state)['pins_ok'] == [uid(B)]
     star(B, P1, True)                                                    # /cdswap-groups re-pins P1, the user decides to keep P2
     assert run(root, state)[0] == 0 and get(root, A, P2 + '.json')['isStarred'] is True, 'pin changes after alignment must sync'
-    assert run(root, state, 'switch', uid(A)[:8])[0] == 0 and cas.load_state(state)['pins_ok'] is None
+    assert run(root, state, 'groups', '--applying')[0] == 0 and cas.load_state(state)['pins_ok'] == []
+    star(B, P1, False)                                                   # /cdswap-groups moved P1 (which unpins it) and was interrupted
+    assert run(root, state)[0] == 0 and get(root, A, P1 + '.json')['isStarred'] is True, 'unpins from an interrupted run must not spread'
+    star(B, P1, True)
+    assert run(root, state, 'groups', '--applied')[0] == 0
+    star(B, P1, False)                                                   # a real unpin in B, then straight to A
+    assert run(root, state, 'switch', uid(A)[:8])[0] == 0 and get(root, A, P1 + '.json')['isStarred'] is False
+    assert cas.load_state(state)['pins_ok'] == [uid(B)], 'an aligned account stays trusted after a switch'
+    star(A, P2, False)                                                   # A has not been aligned yet: held, then used once it is
+    assert run(root, state)[0] == 0 and get(root, B, P2 + '.json')['isStarred'] is True, 'each account needs its own first run'
+    assert run(root, state, 'groups', '--applied')[0] == 0 and cas.load_state(state)['pins_ok'] == sorted([uid(A), uid(B)])
+    assert run(root, state)[0] == 0 and get(root, B, P2 + '.json')['isStarred'] is False
 
     with open(opsp, 'w', encoding='utf-8') as f:
         json.dump({'ownerAccountId': uid(C)}, f)                                                   # account records disagree: must not save the wrong snapshot

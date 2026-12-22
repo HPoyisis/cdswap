@@ -86,6 +86,7 @@ After switching, type `/cdswap-groups` in any Claude session in the app to apply
 | `cdswap sync` | Sync sessions, archives and routines; record the current account's sidebar groups as the template |
 | `cdswap sync --dry-run` | Preview only; nothing is written and the app can stay open |
 | `cdswap groups [--json]` | Show the group and pin template as it applies to the current account (`/cdswap-groups` uses `--json`) |
+| `cdswap groups --applying` | Hold the current account's pin changes back until `--applied` (run by `/cdswap-groups` before it moves sessions) |
 | `cdswap groups --applied` | Record that the current account's pins now match the template (run by `/cdswap-groups`) |
 | `cdswap link-cli [on\|off]` | Make the terminal `cswap` follow app switches; no argument shows the setting (default off) |
 | `cdswap restore [backup-id]` | Roll back a sync or switch (default: the latest). Restore backs up first, so it can be undone too |
@@ -124,8 +125,8 @@ Sidebar groups and new-session presets live in the app's embedded web storage, w
 
 1. `cdswap switch` and `cdswap sync` record the **currently signed-in account's** groups as the template.
 2. After switching, type **`/cdswap-groups`** in any Claude session in the app. Claude uses the app's own sidebar tools to create missing groups and move sessions into them (archived sessions and sessions nested under a parent are skipped). Extra groups are listed and only deleted if you agree.
-3. It also applies **pins**. Pins also live in the app's web layer and follow the account: after a switch the app pushes that account's old pins back into the session files. Moving a pinned session into a group also unpins it (even when it is already in that group) and drops it from your pin order, so `/cdswap-groups` records the current pins first, moves only the sessions whose group differs, then pins the template pins plus the recorded ones. Pins that had to be moved come back below the others, and the report names them so you can drag them back. Extra pins in this account are listed and only removed if you agree.
-4. Until `/cdswap-groups` has run in an account after a switch, that account's pin changes are **not** synced to other accounts (the sync report says so), so stale pins don't spread. Afterwards, pin changes in that account sync normally.
+3. It also applies **pins**. Current app versions (since about mid-December 2026) read pins straight from the session files, so synced pins already show after a switch. The first time an account opens in such a version, the app also brings back that account's old pins once. Moving a pinned session into a group also unpins it (even when it is already in that group) and drops it from your pin order, so `/cdswap-groups` records the current pins first, moves only the sessions whose group differs, then pins the template pins plus the recorded ones. Pins that had to be moved come back below the others, and the report names them so you can drag them back. Extra pins in this account are listed and only removed if you agree.
+4. Until `/cdswap-groups` has run **once** in an account, that account's pin changes are **not** synced to other accounts (the sync report says so), so stale pins don't spread. Afterwards its pin changes always sync, also after later switches. They are held back again only while `/cdswap-groups` is moving sessions, so an interrupted run can't unpin sessions everywhere.
 5. New-session presets have no app tool, so they cannot be synced; set them up in each account.
 
 `/cdswap-groups` runs `cdswap groups --json` and `cdswap groups --applied` through Claude Code's Bash tool, so `cdswap` must be on the `PATH` that Claude Code sees.
@@ -150,7 +151,7 @@ cdswap remembers what everything looked like after the last sync (`~/.local/stat
 | Item | Merge rule |
 |---|---|
 | Session conversation progress | Union across all accounts; the copy with the latest last-activity time wins, so an old copy never overwrites newer progress |
-| Archived, pinned, title | The copy changed since the last sync (if several changed, the latest change wins); each account's archive list is rebuilt from `isArchived`. Pin (`isStarred`) changes are only trusted from an account that has run `/cdswap-groups` since it was switched to |
+| Archived, pinned, title | The copy changed since the last sync (if several changed, the latest change wins); each account's archive list is rebuilt from `isArchived`. Pin (`isStarred`) changes are only trusted from accounts that have run `/cdswap-groups` once |
 | Connector settings | `remoteMcpServersConfig` and `enabledMcpTools` belong to each account; when a copy is overwritten, the target account keeps its own values |
 | Remote Control | The links to Remote Control's cloud sessions (`bridgeSessionIds` and related fields) belong to the account that started them: each account keeps its own, and a new copy for another account gets none. Versions up to 0.1.4 copied them to every account, which made the app report "Previous session is unavailable" after a switch; the first sync with 0.1.5 clears them once in every account, so turn Remote Control on again with `/remote-control` where you need it |
 | Deletions | A session deleted in any account is deleted in the others and gets a deletion marker there. If it received new conversation after the deletion, cdswap **leaves it alone and lists it** for you to decide |

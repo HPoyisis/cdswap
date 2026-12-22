@@ -86,6 +86,7 @@ cdswap switch 2           # 把 app 切到 2 號帳號
 | `cdswap sync` | 同步 session、封存、routine，並記下目前帳號的側邊欄分組當範本 |
 | `cdswap sync --dry-run` | 只預覽，不寫任何檔，app 開著也可以 |
 | `cdswap groups [--json]` | 顯示套用到目前帳號的分組與釘選範本（`/cdswap-groups` 用 `--json`） |
+| `cdswap groups --applying` | 目前帳號的釘選變動先不同步，直到 `--applied`（由 `/cdswap-groups` 在移動 session 前執行） |
 | `cdswap groups --applied` | 記下目前帳號的釘選已對齊範本（由 `/cdswap-groups` 執行） |
 | `cdswap link-cli [on\|off]` | 切 app 時終端機 `cswap` 也跟著切；不帶參數顯示目前設定（預設 off） |
 | `cdswap restore [備份編號]` | 退回某次同步或切換（預設最近一次）。還原前也會先備份，可以再撤銷 |
@@ -124,8 +125,8 @@ cdswap switch 2           # 把 app 切到 2 號帳號
 
 1. `cdswap switch`／`sync` 會記下**目前登入帳號**的分組當範本。
 2. 切到別的帳號後，在 app 任一個 Claude session 打 **`/cdswap-groups`**，Claude 會用 app 自己的側邊欄工具建立缺的分組、把 session 歸組（已封存的、掛在父 session 底下的會略過）。多出來的分組只列出，問過你才刪。
-3. 它也會套用**釘選**。釘選同樣存在 app 網頁層、會跟著帳號換：切過去後，app 會把那個帳號自己的舊釘選推回 session 檔。另外 app 把已釘選的 session 移進分組時會順便取消釘選（就算它本來就在那個分組也一樣），還會把它從你排好的釘選順序裡拿掉，所以 `/cdswap-groups` 會先記下目前的釘選、只移動分組不對的 session、最後把範本的釘選和先前記下的一起釘回去。不得不移動的釘選會排到其他釘選下面，報告會列出是哪幾個，方便你拖回原位。這個帳號多出來的釘選只列出，問過你才取消。
-4. 切過去後還沒跑 `/cdswap-groups` 的帳號，它的釘選變動**不會**同步到其他帳號（同步報告會提醒），免得舊釘選擴散。跑完之後，在那個帳號改的釘選就會照常同步。
+3. 它也會套用**釘選**。新版 app（約 2026 年 12 月中起）直接讀 session 檔裡的釘選，所以同步過的釘選切過去就看得到；每個帳號第一次用新版開啟時，app 還會把那個帳號自己的舊釘選帶回來一次。另外 app 把已釘選的 session 移進分組時會順便取消釘選（就算它本來就在那個分組也一樣），還會把它從你排好的釘選順序裡拿掉，所以 `/cdswap-groups` 會先記下目前的釘選、只移動分組不對的 session、最後把範本的釘選和先前記下的一起釘回去。不得不移動的釘選會排到其他釘選下面，報告會列出是哪幾個，方便你拖回原位。這個帳號多出來的釘選只列出，問過你才取消。
+4. 還沒跑過 `/cdswap-groups` 的帳號，它的釘選變動**不會**同步到其他帳號（同步報告會提醒），免得舊釘選擴散。每個帳號只要跑過**一次**，之後改的釘選就會一直同步，再切換也不用重跑。只有 `/cdswap-groups` 正在移動 session 時會暫停同步，免得跑到一半中斷，把釘選在所有帳號都取消掉。
 5. 開新 session 的預設沒有對應的 app 工具，無法同步；需要的話在各帳號自己設定。
 
 `/cdswap-groups` 透過 Claude Code 的 Bash 工具執行 `cdswap groups --json` 和 `cdswap groups --applied`，所以 Claude Code 看得到的 `PATH` 裡要有 `cdswap`。
@@ -150,7 +151,7 @@ cdswap 會記住「上次同步後的樣子」（`~/.local/state/cdswap/state.js
 | 項目 | 怎麼合併 |
 |---|---|
 | session 對話進度 | 所有帳號取聯集；以「最後活動時間」最新的那份為準，避免舊副本蓋掉新進度 |
-| 封存、釘選、標題 | 取上次同步後改過的那份（多份都改過就取最晚改的）；再依 `isArchived` 重建每個帳號的封存清單。釘選（`isStarred`）只採信切過來後跑過 `/cdswap-groups` 的帳號 |
+| 封存、釘選、標題 | 取上次同步後改過的那份（多份都改過就取最晚改的）；再依 `isArchived` 重建每個帳號的封存清單。釘選（`isStarred`）只採信跑過一次 `/cdswap-groups` 的帳號 |
 | connector 設定 | `remoteMcpServersConfig`、`enabledMcpTools` 是各帳號自己的，覆寫時保留目標帳號原本的值 |
 | Remote Control | 連到 Remote Control 雲端 session 的資料（`bridgeSessionIds` 和相關欄位）屬於開啟它的帳號：各帳號保留自己的，新複製到別的帳號時不帶過去。0.1.4 以前的版本把它們複製到每個帳號，切換後 app 會報「Previous session is unavailable」；升到 0.1.5 後的第一次同步會在所有帳號一次清掉，需要的 session 再打 `/remote-control` 重開 |
 | 刪除 | 任一帳號刪掉的 session，其他帳號也一起刪並補上刪除標記；但刪除之後又有新對話的，**不動它、列出來讓你決定** |
