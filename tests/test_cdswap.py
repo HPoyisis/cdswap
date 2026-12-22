@@ -98,6 +98,7 @@ def fake_exe(p, code):
 
 def main():
     tmp = tempfile.mkdtemp(prefix='cas-test-')
+    os.environ['CLAUDE_CONFIG_DIR'] = os.path.join(tmp, 'claude-config')   # never the real /cdswap-groups
     cas.APP_LOG = os.path.join(tmp, 'main.log')   # never read the real app log
     app = os.path.join(tmp, 'Claude')
     root, state, cfgp = os.path.join(app, 'claude-code-sessions'), os.path.join(tmp, 'state'), os.path.join(app, 'claude_desktop_config.json')
@@ -316,12 +317,16 @@ def main():
     assert os.stat(os.path.join(proj, '-p', 'own.jsonl')).st_mtime == t0, 'the time stays, so claude --resume keeps its order'
     assert cas.plan_links(proj, P, uid(A)) == [], 'nothing left to change'
     assert cas.open_conversations.__defaults__[0] >= 10, 'long enough for the app to end its processes'
-    if not cas.WIN:
-        with open(os.path.join(reg, '2.json'), 'w', encoding='utf-8') as f:   # an app process that hasn't ended yet
-            json.dump({'sessionId': 'none', 'entrypoint': 'claude-desktop', 'pid': os.getpid()}, f)
-        t1 = time.time()
-        assert cas.open_conversations(proj, wait=1) == {'term', 'none'} and time.time() - t1 >= 1, 'waits for it, then leaves its conversation alone'
-        os.remove(os.path.join(reg, '2.json'))
+    with open(os.path.join(reg, '2.json'), 'w', encoding='utf-8') as f:   # an app process that hasn't ended yet
+        json.dump({'sessionId': 'none', 'entrypoint': 'claude-desktop', 'pid': os.getpid()}, f)
+    t1 = time.time()
+    assert cas.open_conversations(proj, wait=1) == {'term', 'none'} and time.time() - t1 >= 1, 'waits for it, then leaves its conversation alone'
+    os.remove(os.path.join(reg, '2.json'))
+    peer = subprocess.Popen([sys.executable, '-c', 'input()'], stdin=subprocess.PIPE)
+    assert cas.alive(peer.pid) and cas.alive(peer.pid) and peer.poll() is None, 'asking must not end the process'
+    assert cas.alive(peer.pid, '1') == (not cas.WIN), 'Windows: another start time means the process ID was reused'
+    peer.communicate(b'\n')
+    assert not cas.alive(peer.pid)
     far = talk('none', link('none', 'cse_b', B), '{"x":"' + 'y' * 3000 + '"}')
     saved_tail, cas.LINK_TAIL = cas.LINK_TAIL, 2000
     assert saved_tail >= 4 << 20 and cas.plan_links(proj, P, uid(A)) == [], 'only the end of the file is read'
@@ -474,6 +479,16 @@ def main():
     assert rc == 0 and "hasn't run /cdswap-groups in the app" in out, out
     assert get(root, A, P1 + '.json')['isStarred'] is True and not get(root, A, P2 + '.json').get('isStarred'), 'old pins must not spread'
     assert get(root, B, P1 + '.json')['isStarred'] is False and get(root, B, P2 + '.json')['isStarred'] is True, 'B\'s files keep the copy of its own UI'
+    assert cas.command_file().startswith(tmp) and not cas.command_outdated(), 'not installed there: nothing to check'
+    os.makedirs(os.path.dirname(cas.command_file()))
+    with open(cas.command_file(), 'w', encoding='utf-8') as f:            # the command file of 0.1.5, never installed again
+        f.write('1. Run `cdswap groups --json` with Bash.\n9. Run `cdswap groups --applied` with Bash')
+    try:
+        run(root, state, 'groups', '--json')
+        raise AssertionError('an old /cdswap-groups must stop at its first step')
+    except SystemExit as e:
+        assert 'cdswap install-command' in str(e), e
+    assert run(root, state, 'groups')[0] == 0 and run(root, state, 'install-command')[0] == 0 and not cas.command_outdated()
     g = json.loads(run(root, state, 'groups', '--json')[1])
     assert P1 in g['pinned'] and [x['session'] for x in g['unpin_candidates']] == [P2], g
     assert P2 in g['pinned_now'] and P1 not in g['pinned_now'], 'record what this account has pinned now, before grouping'
@@ -697,8 +712,15 @@ def main():
     relink(r, B, '33333333', 'session_01AAAAx')   # the backups know only some of the links it still has
     p = cas.plan_now(r, sd)
     assert 'session_01AAAAx' in p['state']['old_links'][S['33333333']] and p['owner'] == {}, p['owner']
+    p = cas.plan(r, {**cas.load_state(sd), 'cleared': {S['33333333']: ['session_01AAAA3']}})
+    assert {'session_01AAAA3', 'session_01AAAAx'} <= set(p['state']['old_links'][S['33333333']]), 'backups that know only some of them are completed'
     cas.save_state(sd, {**cas.load_state(sd), 'old_links': {S['33333333']: ['session_01AAAA3']}})
-    assert 'session_01AAAAx' in cas.plan_now(r, sd)['state']['old_links'][S['33333333']], 'an entry that has only some of them is completed'
+    p = cas.plan_now(r, sd)   # later on, a link such a session gets is that account's own: keep using it after a switch
+    assert p['state']['old_links'][S['33333333']] == ['session_01AAAA3']
+    os.makedirs(os.path.join(tmp, 'conflict-home', 'projects', '-p'))
+    with open(os.path.join(tmp, 'conflict-home', 'projects', '-p', '33333333.jsonl'), 'w', encoding='utf-8') as f:
+        f.write(link('33333333', 'cse_01AAAAx', B) + '\n')
+    assert cas.plan_links(os.path.join(tmp, 'conflict-home', 'projects'), p, uid(B)) == [], 'a working link is not given up because of the conflict'
     forget(sd)
     relink(r, B, '11111111', 'session_01BBBBn')
     assert run(r, sd)[0] == 0

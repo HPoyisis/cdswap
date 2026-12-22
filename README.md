@@ -45,7 +45,7 @@ Claude Desktop stores the Code sidebar list and the local routine schedule **per
 
 ```bash
 uv tool install cdswap --with-executables-from claude-swap   # also puts cswap on PATH
-cdswap install-command          # once: installs /cdswap-groups into ~/.claude/commands
+cdswap install-command          # now and after every upgrade: installs /cdswap-groups into ~/.claude/commands
 ```
 
 - claude-swap is installed inside cdswap's environment, but uv only links the main package's commands onto your PATH; `--with-executables-from claude-swap` links `cswap` too. Upgrades keep it.

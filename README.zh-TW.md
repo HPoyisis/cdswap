@@ -45,7 +45,7 @@ cdswap 讓多個 Claude 桌面 app（Claude Desktop）帳號看到**同一份 Co
 
 ```bash
 uv tool install cdswap --with-executables-from claude-swap   # 連 cswap 指令一起建好
-cdswap install-command          # 只要跑一次：把 /cdswap-groups 裝到 ~/.claude/commands
+cdswap install-command          # 安裝後跑一次，之後每次升級也要再跑：把 /cdswap-groups 裝到 ~/.claude/commands
 ```
 
 - claude-swap 會裝在 cdswap 的環境裡，但 uv 只替主套件建全域指令；加 `--with-executables-from claude-swap` 才會把 `cswap` 也建出來，之後升級會保留。

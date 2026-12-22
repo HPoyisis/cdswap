@@ -357,13 +357,13 @@ def plan_now(root, state_dir):
     """plan() with the saved state, plus the links cleared by 0.1.5 if the state doesn't have them yet."""
     state = load_state(state_dir)
     if 'old_links' not in state:
-        state['old_links'] = cleared_links(state_dir, tuple(backups(state_dir)))
+        state['cleared'] = cleared_links(state_dir, tuple(backups(state_dir)))
     return plan(root, state)
 
 
 def plan(root, state):
     if state.get('version') != STATE_VERSION:
-        state = {'old_links': state.get('old_links')}
+        state = {k: state[k] for k in ('old_links', 'cleared') if k in state}
     prev = set(state.get('homes', {}))   # accounts in the last sync; a newly added account can't signal a deletion
     homes, skipped, warns = discover(root, state.get('homes', {}))
     pool = {}   # equal values shared across all accounts (see share())
@@ -395,8 +395,9 @@ def plan(root, state):
     # The app lists a cloud copy as a session of its own unless some local session has its ID, so clearing the links made every
     # old copy show up. IDs of one account share their first 6 characters (seen on 4 accounts, 2026-12-22): learn whose they are
     # from the links made since the clearing, and give each account only its own IDs back. A session that is deleted in one
-    # account and still used in another was never cleared, so it teaches nothing.
-    old_links = dict(state.get('old_links') or {})
+    # account and still used in another was never cleared, so it teaches nothing; what it holds in the first run counts as old.
+    first = 'old_links' not in state
+    old_links = dict(state.get('cleared' if first else 'old_links') or {})
     relinked = 0
     was, seen = {bare(i) for v in old_links.values() for i in v}, {}
     for a, A in accts.items():
@@ -414,7 +415,7 @@ def plan(root, state):
                 conflicts.append((sid, max(copies.values(), key=activity)['data'].get('title') or ''))
                 for a, c in copies.items():
                     final[a][sid] = c['data']
-                if all_links(copies):   # these were never cleared: they must teach nothing even when the marker is gone one day
+                if first and all_links(copies):   # these were never cleared: they must teach nothing even when the marker is gone one day
                     old_links[sid] = list(dict.fromkeys(old_links.get(sid, []) + all_links(copies)))
                 continue
             for c in copies.values():
@@ -766,6 +767,42 @@ def ls(d):
         return []
 
 
+def win_api():
+    import ctypes
+    from ctypes import wintypes as w
+    k = ctypes.WinDLL('kernel32', use_last_error=True)
+    k.OpenProcess.restype, k.OpenProcess.argtypes = w.HANDLE, (w.DWORD, w.BOOL, w.DWORD)
+    k.WaitForSingleObject.restype, k.WaitForSingleObject.argtypes = w.DWORD, (w.HANDLE, w.DWORD)
+    k.GetProcessTimes.argtypes = (w.HANDLE,) + (ctypes.POINTER(w.FILETIME),) * 4
+    k.CloseHandle.argtypes = (w.HANDLE,)
+    k.CreateFileW.restype, k.CreateFileW.argtypes = w.HANDLE, (w.LPCWSTR, w.DWORD, w.DWORD, w.LPVOID, w.DWORD, w.DWORD, w.HANDLE)
+    return ctypes, w, k
+
+
+def alive(pid, start=None):
+    """Is this process still running? start: procStart from Claude Code's registry, a FILETIME as text on Windows, where it tells
+    a reused process ID apart (all 10 entries of a real machine matched, 2026-12-22)."""
+    if not WIN:
+        try:
+            os.kill(pid, 0)
+        except OSError:
+            return False
+        return True
+    ctypes, w, k = win_api()   # os.kill(pid, 0) would end the process there
+    h = k.OpenProcess(0x1000 | 0x100000, False, int(pid))   # PROCESS_QUERY_LIMITED_INFORMATION | SYNCHRONIZE
+    if not h:
+        return ctypes.get_last_error() == 5   # ERROR_ACCESS_DENIED: it exists but belongs to someone else
+    try:
+        if k.WaitForSingleObject(h, 0) != 0x102:   # WAIT_TIMEOUT: it hasn't ended
+            return False
+        ft = [w.FILETIME() for _ in range(4)]
+        if not start or not k.GetProcessTimes(h, *map(ctypes.byref, ft)):
+            return True
+        return str((ft[0].dwHighDateTime << 32) + ft[0].dwLowDateTime) == str(start)
+    finally:
+        k.CloseHandle(h)
+
+
 def open_conversations(projects, wait=10):
     """Conversations a running Claude Code still has open. The app's own processes can outlive it for a moment and write their
     link again when they end, so wait for those first."""
@@ -775,14 +812,9 @@ def open_conversations(projects, wait=10):
         for f in ls(reg):
             try:
                 d = read_json(os.path.join(reg, f))[1]
-                app = d.get('entrypoint') == 'claude-desktop'
-                if WIN:   # os.kill(pid, 0) would end the process there
-                    if app:
-                        continue
-                else:
-                    os.kill(d['pid'], 0)
-                found[d['sessionId']] = app
-            except (OSError, ValueError, KeyError, TypeError, AttributeError):   # that process is gone, or not a session entry
+                if alive(d['pid'], d.get('procStart')):
+                    found[d['sessionId']] = d.get('entrypoint') == 'claude-desktop'
+            except (OSError, ValueError, KeyError, TypeError, AttributeError):   # not a session entry
                 continue
         if not any(found.values()) or time.time() > end:
             return set(found)
@@ -848,6 +880,18 @@ def plan_links(projects, p, target):
     return out
 
 
+def append_opener(path, flags):
+    """Python's append mode on Windows is a seek and a write, so another program writing at the same time could lose the start of
+    its line (285 of 525,000 lines in a stress test). With FILE_APPEND_DATA the system appends in one step."""
+    if not WIN:
+        return os.open(path, flags)
+    ctypes, w, k = win_api()
+    h = k.CreateFileW(path, 0x4, 0x7, None, 3, 0x80, None)   # FILE_APPEND_DATA, shared, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL
+    if h == w.HANDLE(-1).value:
+        raise ctypes.WinError(ctypes.get_last_error())
+    return msvcrt.open_osfhandle(h, os.O_APPEND | os.O_WRONLY | os.O_BINARY)
+
+
 def add_links(links):
     """Append only: nothing already in a conversation file changes. The file keeps its time, so `claude --resume` keeps its order."""
     n = 0
@@ -858,7 +902,7 @@ def add_links(links):
             with open(path, 'rb') as f:
                 f.seek(-1, 2)
                 data = (b'' if f.read(1) == b'\n' else b'\n') + line + b'\n'
-            with open(path, 'ab', buffering=0) as f:
+            with open(path, 'ab', buffering=0, opener=append_opener) as f:
                 if f.write(data) != len(data):
                     raise OSError(f'disk full? {path}')
             n += 1
@@ -1175,10 +1219,24 @@ def launch_tui(args):
     sys.exit(tui.main(['--root', args.root, '--state', args.state]))
 
 
-def install_command():
-    """Copy /cdswap-groups into Claude Code's user commands (honours CLAUDE_CONFIG_DIR)."""
+def command_file():
+    """Where /cdswap-groups is installed: Claude Code's user commands (honours CLAUDE_CONFIG_DIR)."""
     base = os.environ.get('CLAUDE_CONFIG_DIR') or os.path.join(os.path.expanduser('~'), '.claude')
-    dst = os.path.join(base, 'commands', 'cdswap-groups.md')
+    return os.path.join(base, 'commands', 'cdswap-groups.md')
+
+
+def command_outdated():
+    """Up to 0.1.5, /cdswap-groups didn't run `groups --applying` before it unpins sessions to move them. This version trusts an
+    account's pins for good, so if such a run is interrupted, the next sync would unpin them in every account."""
+    try:
+        with open(command_file(), encoding='utf-8') as f:
+            return '--applying' not in f.read()
+    except (OSError, ValueError):   # not installed there
+        return False
+
+
+def install_command():
+    dst = command_file()
     os.makedirs(os.path.dirname(dst), exist_ok=True)
     shutil.copyfile(os.path.join(os.path.dirname(os.path.abspath(__file__)), 'commands', 'cdswap-groups.md'), dst)
     print(t(f'Installed /cdswap-groups: {dst}', f'已安裝 /cdswap-groups：{dst}'))
@@ -1327,6 +1385,10 @@ def main(argv=None):
                 f'已記下：帳號 {cur[:8]} 的釘選已對齊範本，之後它的釘選變動會同步到其他帳號。'))
         return 0
     if args.command == 'groups':
+        if args.json and command_outdated():   # the first step of every /cdswap-groups version, which stops if it fails
+            raise SystemExit(t('The installed /cdswap-groups is from an older cdswap and could remove pins in every account. '
+                               'Run `cdswap install-command`, then run /cdswap-groups again.',
+                               '已安裝的 /cdswap-groups 是舊版 cdswap 的，可能讓所有帳號的釘選消失。先跑 `cdswap install-command`，再重新打一次 /cdswap-groups。'))
         g = groups_for_current(root, args.state)
         if args.json:
             print(json.dumps(g, ensure_ascii=False))
