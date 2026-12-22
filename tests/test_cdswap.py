@@ -215,6 +215,12 @@ def main():
     rc, out = run(root, state, 'groups', '--json')
     g = json.loads(out)
     assert rc == 0 and g['source'] == uid(A) and g['account'] == uid(B) and g['groups'] == [{'name': 'G1', 'sessions': [S['11111111']]}], g
+    one = get(root, B, S['11111111'] + '.json')
+    put(root, B, S['11111111'] + '.json', {**one, 'forkedFromSessionId': S['22222222']})
+    assert json.loads(run(root, state, 'groups', '--json')[1])['groups'][0]['sessions'] == [], 'a nested fork follows its parent'
+    put(root, B, S['11111111'] + '.json', {**one, 'forkedFromSessionId': S['22222222'], 'lineageDetached': True})
+    assert json.loads(run(root, state, 'groups', '--json')[1])['groups'][0]['sessions'] == [S['11111111']], 'a fork moved to the top level keeps its own group'
+    put(root, B, S['11111111'] + '.json', one)
     s1b = get(root, B, J['11111111'])
     session(root, B, '11111111', time.time(), **dict({k: v for k, v in s1b.items() if k not in ('sessionId', 'cliSessionId')}, isArchived=True))
     assert json.loads(run(root, state, 'groups', '--json')[1])['groups'][0]['sessions'] == [], 'archived sessions are not applied'
@@ -308,6 +314,11 @@ def main():
     assert run(root, state, 'groups', '--applied')[0] == 0 and cas.load_state(state)['pins_ok'] == [uid(B)]
     star(B, P1, True)                                                    # /cdswap-groups re-pins P1, the user decides to keep P2
     assert run(root, state)[0] == 0 and get(root, A, P2 + '.json')['isStarred'] is True, 'pin changes after alignment must sync'
+    assert run(root, state, 'groups', '--applying')[0] == 0 and cas.load_state(state)['pins_ok'] == []
+    star(B, P1, False)                                                   # /cdswap-groups unpinned P1 to move it and was interrupted
+    assert run(root, state)[0] == 0 and get(root, A, P1 + '.json')['isStarred'] is True, 'unpins from an interrupted run must not spread'
+    star(B, P1, True)
+    assert run(root, state, 'groups', '--applied')[0] == 0
     star(B, P1, False)                                                   # a real unpin in B, then straight to A
     assert run(root, state, 'switch', uid(A)[:8])[0] == 0 and get(root, A, P1 + '.json')['isStarred'] is False
     assert cas.load_state(state)['pins_ok'] == [uid(B)], 'an aligned account stays trusted after a switch'

@@ -516,7 +516,8 @@ def groups_for_current(root, state_dir):
             if not os.path.exists(p):
                 continue
             d = read_json(p)[1]
-            if not d.get('isArchived') and not d.get('forkedFromSessionId'):   # archived ones aren't shown; child sessions follow their parent
+            # archived ones aren't shown; a forked session follows its parent unless the user moved it to the top level (lineageDetached)
+            if not d.get('isArchived') and (d.get('lineageDetached') or not d.get('forkedFromSessionId')):
                 keep.append(sid)
         out.append({'name': g['name'], 'sessions': keep})
     # pin template = the merged isStarred from the last sync; unpin_candidates = pinned in this account now but not in the
@@ -1048,6 +1049,7 @@ def main(argv=None):
     ap.add_argument('--json', action='store_true')
     ap.add_argument('--new', action='store_true')
     ap.add_argument('--applied', action='store_true')
+    ap.add_argument('--applying', action='store_true')
     ap.add_argument('-y', '--yes', action='store_true')
     ap.add_argument('--no-app', action='store_true')
     ap.add_argument('--root', default=DEFAULT_ROOT)
@@ -1083,7 +1085,9 @@ def main(argv=None):
         except FormatError as e:
             print(t(f'Stopped: {e}', f'停手：{e}'), file=sys.stderr)
             return 2
-    if args.command == 'groups' and args.applied:   # /cdswap-groups reports back once the pins are aligned: from now on this account's pin changes are trusted
+    # Reported by /cdswap-groups: --applying before it unpins pinned sessions to move them (an interrupted run must
+    # not spread those unpins), --applied once the pins are back: from then on this account's pin changes are trusted
+    if args.command == 'groups' and (args.applied or args.applying):
         cur = current_account(root)
         with open(os.path.join(args.state, 'lock'), 'w') as lk:
             try:
@@ -1094,8 +1098,12 @@ def main(argv=None):
             if not cur or not st:
                 raise SystemExit(t("Can't tell which account Claude Desktop is signed in to, or nothing has been synced yet.",
                                    '看不出 app 目前登入哪個帳號，或還沒同步過。'))
-            st['pins_ok'] = sorted(pins_trusted(st) | {cur})
+            st['pins_ok'] = sorted(pins_trusted(st) | {cur} if args.applied else pins_trusted(st) - {cur})
             atomic_write(os.path.join(args.state, 'state.json'), dumps(st), 0o600)
+        if not args.applied:
+            print(t(f"Recorded: groups and pins are being applied in account {cur[:8]}; its pin changes are not synced until that is done.",
+                    f'已記下：帳號 {cur[:8]} 正在套用分組與釘選，完成前它的釘選變動先不同步。'))
+            return 0
         print(t(f"Recorded: account {cur[:8]}'s pins now match the template; from now on its pin changes sync to the other accounts.",
                 f'已記下：帳號 {cur[:8]} 的釘選已對齊範本，之後它的釘選變動會同步到其他帳號。'))
         return 0
