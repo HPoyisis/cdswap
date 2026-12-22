@@ -185,10 +185,10 @@ An account that had no sessions at the last sync cannot express deletions. Routi
 
 The same code switches to Windows locations and behaviour automatically (based on a hardware probe, 2026-10-20):
 
-- **Locations**: the app is a Squirrel install under `%LOCALAPPDATA%\AnthropicClaude`; data is in `%APPDATA%\Claude` (sessions in `%APPDATA%\Claude\claude-code-sessions`); the import reminder reads `%LOCALAPPDATA%\Claude\logs\main.log`.
+- **Locations**: the app is installed under `%LOCALAPPDATA%\AnthropicClaude`, or since December 2026 as a Windows package (MSIX) under `C:\Program Files\WindowsApps\Claude_…`; cdswap handles both. Data is normally in `%APPDATA%\Claude` (sessions in its `claude-code-sessions` folder). The package version may keep it in `%LOCALAPPDATA%\Claude-Data` or in its own package folder instead; cdswap uses the one the app wrote to last, and stops without writing if the open app turns out to use another one; the import reminder reads `%LOCALAPPDATA%\Claude\logs\main.log`.
 - **Login snapshot**: Cookies are under `Network\` and encrypted with the DPAPI key in `Local State`. `Local State` is shared by the same Windows user on the same computer and is not swapped.
 - **Quitting the app**: cdswap sends a normal close (no force) to the app's main process only. With no session running it exits within about a second. With a Code session running the app asks for confirmation and does not exit by itself: confirm the dialog, or right-click the Claude icon in the system tray and choose Quit. cdswap waits up to 5 minutes and writes only after the app has exited. It reopens the app through its Start-menu AppID.
-- Only `claude.exe` under the `AnthropicClaude` install folder counts as the app. The terminal Claude Code `claude.exe` is never matched, so it is never closed.
+- Only `claude.exe` under one of those two install folders counts as the app. The terminal Claude Code `claude.exe` is never matched, so it is never closed.
 
 ## Full-screen UI
 

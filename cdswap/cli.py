@@ -55,12 +55,29 @@ def t(en, zh):
 
 APP_ID = 'com.anthropic.claudefordesktop'
 DEFAULT_STATE = os.path.expanduser('~/.local/state/cdswap')
-if WIN:   # 2026-10-20 Windows probe: Squirrel install (not MSIX); data lives in Roaming, the log being written lives in Local
+
+
+def win_data(local, roaming):
+    """Windows: the app's data folder. Squirrel installs, and MSIX installs that replaced one, use Roaming\\Claude. A fresh MSIX install
+    uses the package's private folder, and app versions of December 2026 move that to Claude-Data without telling (public reports:
+    anthropics/claude-code issues 103068, 103860, 117298). An old folder can stay behind, so take the one whose config.json is newest.
+    main() checks the choice against the running app (see app_elsewhere)."""
+    def used(d):
+        try:
+            return os.path.getmtime(os.path.join(d, 'config.json')) if os.path.isdir(os.path.join(d, 'claude-code-sessions')) else 0
+        except OSError:
+            return 0
+    return max((os.path.join(roaming, 'Claude'), os.path.join(local, 'Claude-Data', 'claude_pzs8sxrjxfjjc'),
+                os.path.join(local, 'Packages', 'Claude_pzs8sxrjxfjjc', 'LocalCache', 'Roaming', 'Claude')), key=used)
+
+
+if WIN:   # the log being written lives in Local for both kinds of install (Squirrel: probe of 2026-10-20; MSIX: 2026-12-23)
     _LOCAL = os.environ.get('LOCALAPPDATA') or os.path.expanduser(r'~\AppData\Local')
     APP_EXE_DIR = os.path.join(_LOCAL, 'AnthropicClaude')   # the real app is app-<version>\claude.exe; the root claude.exe is a launcher stub
-    DEFAULT_ROOT = os.path.join(os.environ.get('APPDATA') or os.path.expanduser(r'~\AppData\Roaming'), 'Claude', 'claude-code-sessions')
+    DEFAULT_ROOT = os.path.join(win_data(_LOCAL, os.environ.get('APPDATA') or os.path.expanduser(r'~\AppData\Roaming')), 'claude-code-sessions')
     APP_LOG = os.path.join(_LOCAL, 'Claude', 'logs', 'main.log')   # Roaming\Claude\logs also has one, but it hasn't been written since 2026-08
     WIN_APP_ID = 'com.squirrel.AnthropicClaude.claude'   # Start menu AppID (fixed for Squirrel installs)
+    MSIX_DATA = os.path.join(_LOCAL, 'Packages', 'Claude_pzs8sxrjxfjjc')   # exists while the MSIX app is installed (it replaced a Squirrel install by itself, 2026-12-23)
     QUIT_HINT = t("click OK in the app's confirmation dialog; if there is none, right-click the Claude icon in the system tray "
                   "(bottom-right of the taskbar) and choose Quit",
                   '在 app 跳出的確認視窗按確定；沒有視窗的話，在工作列右下角系統匣的 Claude 圖示按右鍵選結束（Quit）')
@@ -1033,12 +1050,13 @@ def restore_plan(root, state_dir, bid):
 
 
 def win_app_procs():
-    """Windows: claude.exe processes under the app's install folder [(pid, parent pid)]; the terminal claude.exe lives elsewhere and doesn't count.
+    """Windows: claude.exe processes under the app's install folder, Squirrel or MSIX [(pid, parent pid)]; the terminal claude.exe lives elsewhere and doesn't count.
     crashpad (the crash reporter) doesn't count either: it can linger after the app exits and would make us wait for nothing.
     Command lines are matched inside PowerShell only and never returned."""
     d = (APP_EXE_DIR + os.sep).replace("'", "''")
     cmd = ("Get-CimInstance Win32_Process -Filter 'Name=''claude.exe''' | Where-Object { $_.ExecutablePath -and "
-           f"$_.ExecutablePath.StartsWith('{d}', [StringComparison]::OrdinalIgnoreCase) -and "
+           f"($_.ExecutablePath.StartsWith('{d}', [StringComparison]::OrdinalIgnoreCase) -or "
+           "$_.ExecutablePath -like '*\\WindowsApps\\Claude_*__pzs8sxrjxfjjc\\*') -and "   # MSIX: the folder name holds the version
            "$_.CommandLine -notlike '*--type=crashpad-handler*' } | ForEach-Object { [string]$_.ProcessId + ' ' + $_.ParentProcessId }")   # no double quotes: Windows rewrites them when building the command line
     r = subprocess.run(['powershell', '-NoProfile', '-NonInteractive', '-Command', cmd],
                        capture_output=True, text=True, errors='replace', timeout=60)
@@ -1055,9 +1073,26 @@ def win_main_pids(procs):
     return [p for p, pp in procs if pp not in pids]
 
 
+def login_locked():
+    """Windows: the running app holds its cookie file so that nobody else can open it. This shows that the app is open even when
+    its processes aren't where win_app_procs() looks, e.g. after it moved to another kind of install. None: no such file (signed out)."""
+    try:
+        open(os.path.join(os.path.dirname(DEFAULT_ROOT), 'Network', 'Cookies'), 'rb').close()
+    except PermissionError:
+        return True
+    except OSError:
+        return None
+    return False
+
+
+def app_elsewhere():
+    """Windows, only while the app is open: its MSIX install doesn't hold the cookie file in the folder we use, so its data is somewhere else."""
+    return WIN and os.path.isdir(MSIX_DATA) and login_locked() is False
+
+
 def app_running():
     if WIN:
-        return bool(win_app_procs())
+        return bool(win_app_procs()) or bool(login_locked())
     r = subprocess.run(['osascript', '-e', f'application id "{APP_ID}" is running'], capture_output=True, text=True)
     out = r.stdout.strip()
     if r.returncode != 0 or out not in ('true', 'false'):
@@ -1068,7 +1103,8 @@ def app_running():
 
 def open_app():
     if WIN:
-        subprocess.run(['explorer.exe', f'shell:AppsFolder\\{WIN_APP_ID}'])   # Start menu AppID; opened in 0.5 s on real hardware (2026-10-20)
+        app = os.path.basename(MSIX_DATA) + '!Claude' if os.path.isdir(MSIX_DATA) else WIN_APP_ID
+        subprocess.run(['explorer.exe', f'shell:AppsFolder\\{app}'])   # Start menu AppID; opened in 0.5 s on real hardware (Squirrel, 2026-10-20)
     else:
         subprocess.run(['open', '-b', APP_ID])
 
@@ -1435,6 +1471,11 @@ def main(argv=None):
     closed = False
     try:
         close_app = writing and real and app_running()
+        if close_app and app_elsewhere():
+            raise RuntimeError(t(f"Claude Desktop is open but isn't using {os.path.dirname(root)}, so its data must be somewhere else now. "
+                                 'If it was just opening or closing, try again; otherwise please report this',
+                                 f'Claude app 開著，但沒有在用 {os.path.dirname(root)}，資料應該已經搬到別的地方。'
+                                 '如果 app 剛好正在開啟或關閉，請再試一次；不是的話請回報這個問題'))
         if close_app and args.no_app:
             print(t(f'Claude Desktop is still open. Quit it first ({QUIT_HINT}), or drop --no-app to let cdswap quit it.',
                     f'Claude app 還開著。請先關閉（{QUIT_HINT}），或拿掉 --no-app 讓工具代關。'), file=sys.stderr)
@@ -1575,7 +1616,7 @@ def main(argv=None):
     finally:
         if closed:
             try:
-                if not app_running():
+                if not (win_app_procs() if WIN else app_running()):   # Windows: an antivirus may still hold the cookie file we just wrote
                     open_app()
                     print(t('Reopened Claude Desktop.', '已重新開啟 Claude app。'))
             except RuntimeError:

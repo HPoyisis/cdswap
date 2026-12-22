@@ -185,10 +185,10 @@ cdswap 會記住「上次同步後的樣子」（`~/.local/state/cdswap/state.js
 
 同一份程式，在 Windows 上會自動改用 Windows 的位置與做法（依 2026-10-20 實機探針結果）：
 
-- **位置**：app 是 Squirrel 安裝在 `%LOCALAPPDATA%\AnthropicClaude`；資料在 `%APPDATA%\Claude`（session 在 `%APPDATA%\Claude\claude-code-sessions`）；終端機對話匯入提醒讀 `%LOCALAPPDATA%\Claude\logs\main.log`。
+- **位置**：app 裝在 `%LOCALAPPDATA%\AnthropicClaude`，2026 年 12 月起也可能是 Windows 套件（MSIX），裝在 `C:\Program Files\WindowsApps\Claude_…`，兩種都支援；資料通常在 `%APPDATA%\Claude`（session 在裡面的 `claude-code-sessions`），套件版也可能放在 `%LOCALAPPDATA%\Claude-Data` 或套件自己的資料夾，cdswap 會用 app 最後寫入的那一個，發現開著的 app 用的是別處就停下來、不寫入；終端機對話匯入提醒讀 `%LOCALAPPDATA%\Claude\logs\main.log`。
 - **登入快照**：Cookies 在 `Network\` 底下，用 `Local State` 裡的 DPAPI 金鑰加密；`Local State` 在同一台電腦、同一個 Windows 使用者之間共用，不換。
 - **關閉 app**：cdswap 只對 app 主行程送一般關閉訊號（不強制結束）。沒有 session 在跑時大約一秒內結束；有 Code session 在跑時 app 會要求確認、不會自己結束：請在確認視窗按確定，或在系統匣的 Claude 圖示按右鍵選 Quit。cdswap 最多等 5 分鐘，app 結束後才開始寫檔，之後用開始選單的 AppID 重開 app。
-- 只有 `AnthropicClaude` 安裝資料夾底下的 `claude.exe` 算是 app；終端機版 Claude Code 的 `claude.exe` 不會被誤判，也不會被關掉。
+- 只有這兩個安裝資料夾底下的 `claude.exe` 算是 app；終端機版 Claude Code 的 `claude.exe` 不會被誤判，也不會被關掉。
 
 ## 全螢幕介面
 

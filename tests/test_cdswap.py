@@ -3,10 +3,12 @@
 
 Run: python tests/test_cdswap.py (stdlib only, Python 3.9+)
 """
+import fnmatch
 import inspect
 import io
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -390,14 +392,21 @@ def main():
     rc, out = run(root, state, 'switch', uid(A)[:8], '--projects', proj)
     assert rc == 0 and '1 conversation(s) no longer point' in out and open(p1, encoding='utf-8').read().endswith('\n' + link(cli1, 'cse_1a', A) + '\n'), out
     # the default folder is used with the real --root
-    saved_root, saved_running, claudecode = cas.DEFAULT_ROOT, cas.app_running, os.environ.pop('CLAUDECODE', None)
+    saved_root, saved_running, saved_elsewhere, claudecode = cas.DEFAULT_ROOT, cas.app_running, cas.app_elsewhere, os.environ.pop('CLAUDECODE', None)
     cas.DEFAULT_ROOT, cas.app_running = root, lambda: False
     try:
         for x, own in ((B, 'cse_1b'), (A, 'cse_1a')):
             rc, out = run(root, state, 'switch', uid(x)[:8])
             assert rc == 0 and '1 conversation(s) no longer point' in out and open(p1, encoding='utf-8').read().endswith('\n' + link(cli1, own, x) + '\n'), out
+        cas.app_running = cas.app_elsewhere = lambda: True   # Windows: the open app uses another data folder
+        before = files()
+        for cmd in (('switch', uid(B)[:8]), ('sync',)):
+            err = io.StringIO()
+            with redirect_stderr(err):
+                rc, _ = run(root, state, *cmd)
+            assert rc == 3 and "isn't using" in err.getvalue() and files() == before, 'stops before quitting the app and writes nothing: ' + err.getvalue()
     finally:
-        cas.DEFAULT_ROOT, cas.app_running = saved_root, saved_running
+        cas.DEFAULT_ROOT, cas.app_running, cas.app_elsewhere = saved_root, saved_running, saved_elsewhere
         if claudecode is not None:
             os.environ['CLAUDECODE'] = claudecode
     before, real_restore = files(), cas.restore_login
@@ -839,7 +848,7 @@ def main():
         cas.LOGIN_FILES = saved_files
 
     # ── Windows quit: send the close signal to the main process only (real process tree, 2026-10-20: the main process's parent is explorer, all others hang under it) ──
-    real_run, had_dir = cas.subprocess.run, hasattr(cas, 'APP_EXE_DIR')
+    real_run, had = cas.subprocess.run, {k: vars(cas)[k] for k in ('WIN', 'APP_EXE_DIR', 'WIN_APP_ID', 'MSIX_DATA', 'DEFAULT_ROOT') if k in vars(cas)}
     cas.APP_EXE_DIR = 'C:\\Users\\o\'b\\AppData\\Local\\AnthropicClaude'
     try:
         seen = []
@@ -849,10 +858,58 @@ def main():
         assert procs == [(8736, 15476), (23156, 8736), (22936, 8736)], procs
         assert cas.win_main_pids(procs) == [8736], 'only the main process is closed'
         assert "o''b" in seen[0][-1] and '"' not in seen[0][-1], 'PowerShell command: single quotes escaped, no double quotes'
+        # MSIX install (a real machine, 2026-12-23): the same command finds the app there, but not the terminal's claude.exe or the app's alias
+        like = re.search(r"-or \$_\.ExecutablePath -like '([^']+)'\) -and ", seen[0][-1]).group(1)
+        for exe, is_app in ((r'C:\Program Files\WindowsApps\Claude_19.39161.7.0_x64__pzs8sxrjxfjjc\app\Claude.exe', True),
+                            (r'C:\Users\b\AppData\Local\Microsoft\WindowsApps\Claude.exe', False), (r'C:\Users\b\.local\bin\claude.exe', False),
+                            (r'C:\Users\b\AppData\Roaming\Claude\claude-code\2.1.354\claude.exe', False)):
+            assert fnmatch.fnmatchcase(exe.lower(), like.lower()) == is_app, exe
+        # an app whose processes we can't find still counts as open while it holds its cookie file
+        msix = os.path.join(tmp, 'msix')
+        cas.WIN, cas.WIN_APP_ID, cas.MSIX_DATA = True, 'squirrel-id', os.path.join(msix, 'Packages', 'Claude_pzs8sxrjxfjjc')
+        cas.DEFAULT_ROOT = os.path.join(msix, 'Claude', 'claude-code-sessions')
+        assert cas.app_running(), 'open: its processes are listed'
+        cas.subprocess.run = lambda args, **kw: seen.append(args) or type('R', (), {'returncode': 0, 'stderr': '', 'stdout': ''})()
+        assert not cas.app_running(), 'closed: no processes, no cookie file'
+        cookies = os.path.join(msix, 'Claude', 'Network', 'Cookies')
+        os.makedirs(os.path.dirname(cookies))
+        open(cookies, 'w').close()
+        assert not cas.app_running(), 'closed: no processes, the cookie file can be opened'
+        tried = []
+
+        def locked(name, *a):
+            tried.append(name)
+            raise PermissionError(13, 'used by another process')
+        cas.open = locked
+        try:
+            assert cas.app_running() and tried == [cookies], 'open: the cookie file is held'
+            assert not cas.app_elsewhere(), 'and the app uses this folder'
+        finally:
+            del cas.open
+        # the data folder: the one the app wrote to last, whichever kind of install left the others behind
+        loc, roam = os.path.join(msix, 'Local'), os.path.join(msix, 'Roaming')
+        old = os.path.join(roam, 'Claude')
+        assert cas.win_data(loc, roam) == old, 'nothing there yet'
+        pack = os.path.join(loc, 'Packages', 'Claude_pzs8sxrjxfjjc', 'LocalCache', 'Roaming', 'Claude')
+        for n, d in enumerate((pack, os.path.join(loc, 'Claude-Data', 'claude_pzs8sxrjxfjjc'), old)):
+            os.makedirs(d)
+            open(os.path.join(d, 'config.json'), 'w').close()
+            os.utime(os.path.join(d, 'config.json'), (n + 1, n + 1))
+            assert cas.win_data(loc, roam) != d, 'no sessions in it'
+            os.makedirs(os.path.join(d, 'claude-code-sessions'))
+            assert cas.win_data(loc, roam) == d, d
+        for want in (r'shell:AppsFolder\squirrel-id', r'shell:AppsFolder\Claude_pzs8sxrjxfjjc!Claude'):   # before and after the MSIX install
+            cas.open_app()
+            assert seen[-1] == ['explorer.exe', want], seen[-1]
+            assert cas.app_elsewhere() == ('!' in want), 'only an MSIX install moves its data'
+            os.makedirs(cas.MSIX_DATA, exist_ok=True)
+        os.remove(cookies)
+        assert not cas.app_elsewhere(), 'signed out: no cookie file, no conclusion'
     finally:
         cas.subprocess.run = real_run
-        if not had_dir:
-            del cas.APP_EXE_DIR
+        for k in ('WIN', 'APP_EXE_DIR', 'WIN_APP_ID', 'MSIX_DATA', 'DEFAULT_ROOT'):
+            vars(cas).pop(k, None)
+        vars(cas).update(had)
     print('cdswap self-test: all passed')
 
 
