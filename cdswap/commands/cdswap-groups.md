@@ -17,7 +17,8 @@ Use the Claude Desktop app's own sidebar tools (`mcp__ccd_sidebar__*`) to apply 
      4. Call `set_pinned` (`pinned: true`) for **every** session unpinned in round 2, also when its move failed.
    - Never unpin or pin again a pinned session that is already in the right group.
    - If it replies "nested under …": remove that session from the list and retry (it follows its parent session).
-   - If it replies "is archived": remove it and retry.
+   - If it replies "is archived" for a session unpinned in round 2: the app archived it by itself, because it auto-archives a session whose pull request is merged as soon as it is not pinned. Bring it back right after round 4: `mcp__ccd_session_mgmt__unarchive_session`, then move it, then `set_pinned` (`pinned: true`), and say so in the report. If it cannot be brought back, tell the user its title.
+   - If it replies "is archived" for any other session: remove it and retry.
    - Any other error: note it, report it at the end, and do not retry endlessly.
 6. Groups the current account has but the template does not: **do not delete them**. List their names and ask the user whether to delete them (call `delete_group` only after the user explicitly agrees).
 7. Pins (**always after the grouping in step 5**): call `mcp__ccd_sidebar__set_pinned` (`pinned: true`) **only for sessions in `pinned` that are not in the "already pinned" set**. Newly pinned sessions appear below the existing pins. Usually there are none, because the app reads pins from the session files that cdswap syncs. Check too that every session unpinned in step 5 is pinned again. If one call fails, note it and continue with the next.
