@@ -246,6 +246,64 @@ def main():
     rc, out = run(root, state, 'switch', uid(B)[:8])
     assert rc == 0 and login_state() == (uid(B), 'tc2-B', 'cookie-B', 'idb-B', 'en-US'), (out, login_state())
     assert run(root, state, 'switch', uid(B)[:8])[0] == 0, 'already the target account: do nothing'
+    # ── Remote Control: the conversation files are shared, so after a switch their last link must not be another account's ──
+    proj = os.path.join(tmp, 'claude-home', 'projects')
+    os.makedirs(os.path.join(proj, '-p'))
+    os.makedirs(os.path.join(tmp, 'claude-home', 'sessions'))
+
+    def link(cli, cid, acct=None, **kw):
+        return json.dumps({'type': 'bridge-session', 'sessionId': cli, 'bridgeSessionId': cid, 'lastSequenceNum': 0, **kw,
+                           **({'ownerAccountUuid': uid(acct), 'ownerOrganizationUuid': org(acct)} if acct else {})}, separators=(',', ':'))
+
+    def talk(cli, *lines, end='\n'):
+        p = os.path.join(proj, '-p', cli + '.jsonl')
+        with open(p, 'w', encoding='utf-8', newline='') as f:
+            f.write('\n'.join(['{"type":"user","text":"\\n{\\"type\\":\\"bridge-session\\",x"}', *lines]) + end)
+        os.utime(p, (t0, t0))
+        return p
+
+    sess = {x: {'cliSessionId': x, **kw} for x, kw in {
+        'own': {'bridgeSessionIds': ['session_old', 'session_a']}, 'first': {'bridgeSessionIds': ['session_a']}, 'none': {}, 'mine': {},
+        'empty': {}, 'nolink': {}, 'arch': {'isArchived': True}, 'term': {}, 'torn': {}}.items()}
+    talk('own', link('own', 'cse_a', A, lastSequenceNum=7), link('own', 'cse_b', B))
+    talk('first', link('first', 'cse_b', B))
+    talk('none', link('none', 'cse_b', B))
+    talk('mine', link('mine', 'cse_b', B), link('mine', 'cse_a', A))
+    talk('empty', link('empty', 'cse_b', B), link('empty', ''))
+    talk('nolink')
+    talk('arch', link('arch', 'cse_b', B))
+    talk('term', link('term', 'cse_b', B))
+    talk('torn', link('torn', 'cse_b', B), end='')
+    talk('other', link('other', 'cse_b', B))   # not in the sidebar
+    for n, d in {'1': {'sessionId': 'term', 'entrypoint': 'cli'}, '2': {'sessionId': 'none', 'entrypoint': 'claude-desktop'}}.items():
+        with open(os.path.join(tmp, 'claude-home', 'sessions', n + '.json'), 'w', encoding='utf-8') as f:
+            json.dump(d, f)
+    before = snap(proj)
+    assert cas.add_links(cas.plan_links(proj, uid(A), org(A), sess)) == 4
+    after = snap(proj)
+    added = {os.path.basename(k)[:-6]: after[k][len(v):].decode() for k, v in before.items() if after[k] != v}
+    assert all(after[k].startswith(v) for k, v in before.items()), 'append only: what was there stays'
+    assert added == {'own': link('own', 'cse_a', A, lastSequenceNum=7) + '\n', 'none': link('none', '') + '\n', 'torn': '\n' + link('torn', '') + '\n',
+                     'first': link('first', 'cse_a', A, noHistoryBackfill=True) + '\n'}, added
+    assert os.stat(os.path.join(proj, '-p', 'own.jsonl')).st_mtime == t0, 'the time stays, so claude --resume keeps its order'
+    assert cas.plan_links(proj, uid(A), org(A), sess) == [], 'nothing left to change'
+    talk('mine', link('mine', 'cse_b', B), '{"type":"bridge-session","sessionId":"mine"}')
+    try:
+        cas.plan_links(proj, uid(A), org(A), sess)
+        raise SystemExit('an unknown link format must stop the step')
+    except cas.FormatError:
+        pass
+    before = snap(proj)
+    assert run(root, state, 'switch', uid(A)[:8])[0] == 0 and run(root, state, 'switch', uid(B)[:8])[0] == 0
+    assert snap(proj) == before, 'with a copied --root, no conversation file is touched unless --projects is given'
+    cli1 = get(root, A, J['11111111'])['cliSessionId']
+    p1 = talk(cli1, link(cli1, 'cse_b', B))
+    rc, out = run(root, state, 'switch', uid(A)[:8], '--projects', proj)
+    assert rc == 0 and '1 conversation(s) no longer point' in out and open(p1, encoding='utf-8').read().endswith(link(cli1, '') + '\n'), out
+    talk(cli1, '{"type":"bridge-session","x":1}')
+    rc, out = run(root, state, 'switch', uid(B)[:8], '--projects', proj)
+    assert rc == 0 and 'links left alone' in out and login_state()[:2] == (uid(B), 'tc2-B'), out
+
     # ── adding a 4th account E: add --new signs out locally (not via the app's Sign out); E is recognised with no sessions yet and gets filled by sync ──
     rc, out = run(root, state, 'add', '--new')
     c = json.load(open(os.path.join(app, 'config.json'), encoding='utf-8'))

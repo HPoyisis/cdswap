@@ -10,7 +10,8 @@ Sidebar groups and new-session defaults live in the Local Storage of the app's e
 changed from outside (the config file is only a copy the app writes); cdswap only records the current account's
 groups as a template, and after a switch /cdswap-groups applies it through the app's own tools.
 Merging is three-way: remember how things looked after the last sync and only take copies that really changed since.
-Files are changed only while the app is closed, and every file touched is backed up first.
+Files are changed only while the app is closed, and every file overwritten or deleted is backed up first. Conversation
+files only ever get one Remote Control line appended (see plan_links).
 """
 import argparse
 import hashlib
@@ -95,6 +96,8 @@ def importable_cli():
         n = int(m.group(1)) if m.group(1) else max(0, n - int(m.group(2)))
     return n
 CONFIG = 'claude_desktop_config.json'   # one level above root
+PROJECTS = os.path.expanduser('~/.claude/projects')   # conversation files, shared by every account and the terminal
+LINK_TAIL = 4 * 1024 * 1024
 UUID = re.compile(r'^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$')
 # Each account's own claude.ai connector settings: keep the target account's values when overwriting an existing copy
 ACCOUNT_LOCAL = ('remoteMcpServersConfig', 'enabledMcpTools')
@@ -668,6 +671,71 @@ def print_importable():
                 f'終端機對話：app 偵測到 {n} 個還沒進側邊欄；到 {IMPORT_HINT}匯入，下次同步會補到其他帳號'))
 
 
+def plan_links(projects, acct, org, sessions):
+    """Remote Control lines to append for the account being switched to: [(conversation file, line)].
+
+    Claude Code reconnects to the last 'bridge-session' line of a conversation file, and every account shares those files. If
+    that line belongs to another account, the first try after a switch fails ("Previous session is unavailable"). A later line
+    wins, so append this account's own cloud session, or an empty one ("start a new one") if it has none.
+    """
+    busy = set()   # conversations open in a terminal: Claude Code is writing to those files
+    reg = os.path.join(os.path.dirname(projects), 'sessions')
+    for f in os.listdir(reg) if os.path.isdir(reg) else []:
+        try:
+            d = json.loads(open(os.path.join(reg, f), 'rb').read())
+            if d.get('entrypoint') != 'claude-desktop':
+                busy.add(d.get('sessionId'))
+        except (OSError, ValueError, AttributeError):
+            continue
+    want = {d['cliSessionId']: d.get('bridgeSessionIds') or [] for d in sessions.values()
+            if d.get('cliSessionId') and not d.get('isArchived') and d['cliSessionId'] not in busy}
+    out, head = [], b'{"type":"bridge-session",'
+    for folder in sorted(os.listdir(projects)) if os.path.isdir(projects) else []:
+        folder = os.path.join(projects, folder)
+        for name in sorted(os.listdir(folder)) if os.path.isdir(folder) else []:
+            cli, ext = os.path.splitext(name)
+            if ext != '.jsonl' or cli not in want:
+                continue
+            path = os.path.join(folder, name)
+            try:
+                with open(path, 'rb') as f:   # ponytail: last 4 MB only (files reach 350 MB); Claude Code repeats the line, seen at most 2.9 MB from the end
+                    f.seek(max(0, f.seek(0, 2) - LINK_TAIL))
+                    tail = f.read()
+            except OSError:   # e.g. a link to a drive that isn't connected
+                continue
+            try:
+                recs = [json.loads(head + x.split(b'\n', 1)[0]) for x in (b'\n' + tail).split(b'\n' + head)[1:]]
+                if not recs or not recs[-1]['bridgeSessionId'] or recs[-1].get('ownerAccountUuid') == acct:
+                    continue
+                own = [re.sub('^session_', 'cse_', x) for x in want[cli]][-1:]   # the app and Claude Code use different prefixes
+                new = {'type': 'bridge-session', 'sessionId': cli, 'bridgeSessionId': '', 'lastSequenceNum': 0}
+                if own:
+                    old = [r for r in recs if r['bridgeSessionId'] == own[0]][-1:] or [{'noHistoryBackfill': True}]
+                    new = {**new, **old[0], 'bridgeSessionId': own[0], 'ownerAccountUuid': acct, 'ownerOrganizationUuid': org}
+            except (ValueError, KeyError, TypeError) as e:
+                raise FormatError(f'{path}: {e!r}')
+            out.append((path, compact(new)))
+    return out
+
+
+def add_links(links):
+    """Append only: nothing already in a conversation file changes. The file keeps its time, so `claude --resume` keeps its order."""
+    n = 0
+    for path, line in links:
+        try:
+            st = os.stat(path)
+            with open(path, 'rb') as f:
+                f.seek(-1, 2)
+                gap = b'' if f.read(1) == b'\n' else b'\n'
+            with open(path, 'ab') as f:
+                f.write(gap + line + b'\n')
+            os.utime(path, ns=(st.st_atime_ns, st.st_mtime_ns))
+            n += 1
+        except OSError as e:
+            print(t(f'  ⚠️ Remote Control link not updated: {e}', f'  ⚠️ Remote Control 連結沒有更新：{e}'))
+    return n
+
+
 def backups(state_dir):
     bd = os.path.join(state_dir, 'backups')
     if not os.path.isdir(bd):
@@ -1054,6 +1122,7 @@ def main(argv=None):
     ap.add_argument('--no-app', action='store_true')
     ap.add_argument('--root', default=DEFAULT_ROOT)
     ap.add_argument('--state', default=DEFAULT_STATE)
+    ap.add_argument('--projects')   # conversation files; the real ones are used only with the real --root
     args = ap.parse_args(argv)
     if WIN:   # piped output (e.g. /cdswap-groups reading --json) would use the ANSI code page and crash on CJK or symbols
         for stream in (sys.stdout, sys.stderr):
@@ -1239,6 +1308,15 @@ def main(argv=None):
                 print(t(f'▸ Written (backup id {bid})', f'▸ 寫入（備份編號 {bid}）'), flush=True)
             else:
                 save_state(args.state, p['state'])
+            projects = args.projects or (PROJECTS if real else None)
+            if projects and target in p['homes']:
+                try:
+                    n_links = add_links(plan_links(projects, target, os.path.basename(p['homes'][target]), p['final'][target]))
+                    if n_links:
+                        print(t(f'▸ Remote Control: {n_links} conversation(s) no longer point to another account\'s cloud session',
+                                f'▸ Remote Control：{n_links} 個對話改掉了別帳號的雲端連結'), flush=True)
+                except FormatError as e:   # only this step stops: Remote Control then needs a second try, the switch itself is fine
+                    print(t(f'  ⚠️ Remote Control links left alone, unexpected format: {e}', f'  ⚠️ Remote Control 連結沒有動，格式跟預期不同：{e}'), flush=True)
             if known:
                 print(t(f'▸ Restoring the login of {n}: {email}…', f'▸ 換上 {n}: {email} 的登入…'), flush=True)
                 restore_login(app_dir, args.state, target)
