@@ -1428,6 +1428,19 @@ def main():
                 cas.atomic_write = real
         assert run(r, sd)[0] == 0 and of(A, '00000000') == new and not of(B, '00000000'), (how, of(A, '00000000'))
 
+    # an older backup of 0.1.4 was restored: by its date B's session looks new, but a backup shows that the link was copied from A
+    r, sd, of = phone('phone-older', known=False)
+    st = cas.load_state(sd)
+    session(r, B, '66666666', t0, title='new', createdAt=later(), lastActivityAt=100, **new)
+    b = os.path.join(sd, 'backups', '20200101-000000')
+    os.makedirs(os.path.join(b, 'files'))
+    rel = os.path.relpath(path(r, A, f'local_{uid("66666666")}.json'), os.path.dirname(r))
+    os.makedirs(os.path.dirname(os.path.join(b, 'files', rel)))
+    shutil.copy2(path(r, B, f'local_{uid("66666666")}.json'), os.path.join(b, 'files', rel))
+    with open(os.path.join(b, 'manifest.json'), 'w', encoding='utf-8') as f:
+        json.dump({'base': os.path.dirname(r), 'created': [], 'saved': [rel], 'state': st}, f)
+    assert run(r, sd)[0] == 0 and not of(A, '66666666') and not of(B, '66666666'), of(B, '66666666')
+
     # made after the last sync by its date, but in both accounts: the clock was wrong, so nobody knows whose the links are
     r, sd, of = phone('phone-clock', known=False)
     for x in (A, B):

@@ -456,8 +456,8 @@ def plan(root, state, relink=False):
     for sid in sorted(live) if reset_remote else []:
         copies = copies_of(sid)
         linked = sum(any(k in c['data'] for k in REMOTE_LOCAL) for c in copies.values())   # an interrupted sync may have made copies without links
-        if linked == 1 and born(sid) > state.get('synced_at', float('inf')) * 1000:
-            continue   # made since the last sync: 0.1.4 never copied it, so its links are that account's own
+        if linked == 1 and sid not in old_links and born(sid) > state.get('synced_at', float('inf')) * 1000:
+            continue   # made since the last sync, and no backup shows otherwise: 0.1.4 never copied it, so its links are that account's own
         if any(k in c['data'] for c in copies.values() for k in REMOTE_LOCAL):
             cleared.add(sid)
             ids = list(dict.fromkeys(old_links.get(sid, []) + all_links(copies)))
