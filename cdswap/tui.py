@@ -365,7 +365,7 @@ class CdswapApp(CswapApp):
         if acct is None:
             self.notify('This account has no Claude Desktop sessions yet — log into it in the app once', severity='warning')
             return
-        if acc.is_active:
+        if acc.is_active and cdswap.has_tokens(os.path.dirname(self.root)):
             self.notify(f'Claude Desktop is already on {acc.email}')
             return
         first = '' if cdswap.has_login(self.state_dir, acct) else \

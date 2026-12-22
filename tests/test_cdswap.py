@@ -10,6 +10,7 @@ import json
 import os
 import re
 import shutil
+import sqlite3
 import subprocess
 import sys
 import tempfile
@@ -102,6 +103,7 @@ def main():
     tmp = tempfile.mkdtemp(prefix='cas-test-')
     os.environ['CLAUDE_CONFIG_DIR'] = os.path.join(tmp, 'claude-config')   # never the real /cdswap-groups
     cas.APP_LOG = os.path.join(tmp, 'main.log')   # never read the real app log
+    cas.PROJECTS = os.path.join(tmp, 'no-projects')   # never the real conversations
     app = os.path.join(tmp, 'Claude')
     root, state, cfgp = os.path.join(app, 'claude-code-sessions'), os.path.join(tmp, 'state'), os.path.join(app, 'claude_desktop_config.json')
     t0 = 1_700_000_000
@@ -252,11 +254,190 @@ def main():
     rc, out = run(root, state, 'switch', uid(B)[:8])
     assert rc == 0 and login_state() == (uid(B), 'tc2-B', 'cookie-B', 'idb-B', 'en-US'), (out, login_state())
     assert run(root, state, 'switch', uid(B)[:8])[0] == 0, 'already the target account: do nothing'
+
+    # ── a swap that fails halfway (Windows review, 2026-12-23: another program held the cookie file) never spoils a saved login ──
+    def saved_logins():
+        return {os.path.join(d, f): open(os.path.join(d, f), encoding='utf-8').read() for d, _, fs in os.walk(os.path.join(state, 'logins')) for f in fs}
+
+    def quiet(*a):
+        err = io.StringIO()
+        with redirect_stderr(err):
+            return run(root, state, *a)[0], err.getvalue()
+    full, on_b, real_replace = saved_logins(), login_state(), cas.replace
+
+    def held(times):   # the cookie file can't be replaced that many times
+        def f(src, dst):
+            if dst == ck and times:
+                times.pop()
+                raise PermissionError(13, 'held by another program')
+            return real_replace(src, dst)
+        return f
+    def swaps(what, want):   # one failure: back on the login just saved; two: signed out, app stays closed, every saved login still good
+        try:
+            cas.replace = held([1])
+            rc, err = quiet(*what)
+            assert rc == 3 and 'still on' in err and login_state() == want and saved_logins() == full, err
+            cas.replace = held([1, 1])
+            rc, err = quiet(*what)
+            assert rc == 3 and 'stays closed' in err and cas.signed_out(app) and saved_logins() == full, err
+            assert cas.current_account(root) == want[0], 'half a login never names the new account: its old groups would become the template'
+        finally:
+            cas.replace = real_replace
+    swaps(('switch', uid(A)[:8]), on_b)
+    rc, out = run(root, state, 'switch', uid(A)[:8])
+    on_a = (uid(A), 'tc2-A', 'cookie-A', 'idb-A', 'en-US')
+    assert rc == 0 and 'nothing to save' in out and login_state() == on_a and saved_logins() == full, 'then either login still works'
+    conf = os.path.join(app, 'config.json')
+
+    def stuck(times, target=conf):   # replacing this file fails that many times; everything else works
+        def f(src, dst):
+            if dst == target and times:
+                times.pop()
+                raise PermissionError(13, 'held by another program')
+            return real_replace(src, dst)
+        return f
+    try:
+        cas.replace = stuck([1, 1])
+        rc, err = quiet('switch', uid(B)[:8])
+        assert rc == 3 and 'still on' in err and login_state() == on_a, 'config.json itself is held: nothing changed, so it is not signed out: ' + err
+        cas.replace = stuck([1], cas.login_dir(state, uid(A)))
+        rc, err = quiet('add')
+        assert rc == 3 and saved_logins() == full and login_state() == on_a, 'the new snapshot cannot be put in place: the old one stays: ' + err
+    finally:
+        cas.replace = real_replace
+    # killed between the two renames that put a new snapshot in place: the previous one is used again
+    for x, cmd in ((A, ('add',)), (B, ('switch', uid(B)[:8]))):
+        d = cas.login_dir(state, uid(x))
+        os.rename(d, d + '.old')
+        if x == A:
+            try:
+                cas.replace = stuck([1], d + '.old')   # the save fails as well
+                assert quiet(*cmd)[0] == 3 and saved_logins() == full
+            finally:
+                cas.replace = real_replace
+        else:
+            assert run(root, state, *cmd)[0] == 0 and login_state() == on_b and saved_logins() == full
+    assert run(root, state, 'switch', uid(A)[:8])[0] == 0 and login_state() == on_a
+    # cut off in the middle: the old account stays the current one, so its groups (not the target's old ones) are the template on the next try
+
+    def cut(src, dst):
+        if dst == ck:
+            raise KeyboardInterrupt
+        return real_replace(src, dst)
+    cas.replace = cut
+    try:
+        quiet('switch', uid(B)[:8])
+        raise AssertionError('should have been interrupted')
+    except KeyboardInterrupt:
+        pass
+    finally:
+        cas.replace = real_replace
+    assert cas.current_account(root) == uid(A) and cas.signed_out(app) and saved_logins() == full
+    assert run(root, state, 'switch', uid(B)[:8])[0] == 0 and login_state() == on_b and saved_logins() == full
+    assert run(root, state, 'switch', uid(A)[:8])[0] == 0 and login_state() == on_a
+    # add --new signs out the same way
+    real_logout = cas.logout_app
+
+    def half(app_dir):
+        c = {k: v for k, v in json.load(open(conf, encoding='utf-8')).items() if k not in cas.LOGIN_KEYS}
+        with open(conf, 'w', encoding='utf-8') as f:
+            json.dump(c, f, indent='\t')
+        raise PermissionError(13, 'held by another program')
+    cas.logout_app = half
+    try:
+        rc, err = quiet('add', '--new')
+        assert rc == 3 and 'still on' in err and 'No files were written' not in err and login_state() == on_a and saved_logins() == full, err
+        # Ctrl-C in the middle of a swap: the app is not reopened on half a login
+        opened, real = [], (cas.DEFAULT_ROOT, cas.app_running, cas.app_elsewhere, cas.do_quit, cas.open_app, cas.win_app_procs, os.environ.pop('CLAUDECODE', None))
+        cas.DEFAULT_ROOT, cas.app_elsewhere, cas.win_app_procs = root, lambda: False, lambda: []
+        cas.open_app = lambda: opened.append(1)
+
+        def interrupted(app_dir):
+            try:
+                half(app_dir)
+            except PermissionError:
+                raise KeyboardInterrupt from None
+        try:
+            for cmd, fn, fails, reopened in ((('add', '--new'), half, [], [1]), (('add', '--new'), half, [1], []), (('add', '--new'), interrupted, [], []),
+                                             (('switch', uid(B)[:8]), None, [1], [1]), (('switch', uid(B)[:8]), None, [1, 1], [])):
+                cas.logout_app, cas.replace, running = fn, held(fails), [1]
+                cas.app_running = lambda: bool(running)
+                cas.do_quit = lambda: not running.clear()
+                opened.clear()
+                try:
+                    with redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()):
+                        cas.main([*cmd, '-y', '--root', root, '--state', state])
+                except KeyboardInterrupt:
+                    pass
+                cas.replace = real_replace
+                assert opened == reopened and saved_logins() == full, (cmd, fn, opened)
+                assert run(root, state, 'switch', uid(A)[:8])[0] == 0 and login_state() == on_a
+        finally:
+            cas.DEFAULT_ROOT, cas.app_running, cas.app_elsewhere, cas.do_quit, cas.open_app, cas.win_app_procs = real[:6]
+            if real[6] is not None:
+                os.environ['CLAUDECODE'] = real[6]
+    finally:
+        cas.logout_app = real_logout
+    assert run(root, state, 'switch', uid(A)[:8])[0] == 0 and login_state() == on_a and saved_logins() == full
+    # ── no login cache in config.json: signed out (e.g. a saved login the app no longer accepts), or signed in a moment ago? the session cookie tells ──
+
+    def edit_config(**kw):
+        c = {k: v for k, v in json.load(open(conf, encoding='utf-8')).items() if not k.startswith('oauth:')}
+        with open(conf, 'w', encoding='utf-8') as f:
+            json.dump({**c, **kw}, f, indent='\t')
+
+    def cookies(*names):
+        os.remove(ck)
+        db = sqlite3.connect(ck)
+        db.execute('CREATE TABLE cookies (host_key TEXT, name TEXT, value TEXT)')
+        db.executemany("INSERT INTO cookies VALUES ('.claude.ai', ?, '')", [(n,) for n in names])
+        db.commit()
+        db.close()
+
+    def everything():
+        return {os.path.join(d, f): open(os.path.join(d, f), 'rb').read() for d, _, fs in os.walk(app) for f in fs}
+    for x, want in ((A, on_a), (B, on_b)):   # back to the same account, then on to another one
+        edit_config()
+        cookies('lastActiveOrg')
+        assert run(root, state, 'switch', uid(x)[:8])[0] == 0 and login_state() == want and saved_logins() == full, f'signed out: {x}'
+    for names in (('sessionKey',), ('sessionKeyV2',), ('sessionKeyV3',), None):   # signed in, tokens still to come; None = the cookie file can't be read
+        edit_config()
+        if names:
+            cookies(*names)
+        else:
+            with open(ck, 'w', encoding='utf-8') as f:
+                f.write('not a database')
+        before = everything()
+        for cmd in (('switch', uid(A)[:8]), ('add', '--new'), ('add',)):
+            rc, err = quiet(*cmd)
+            assert rc == 3 and 'no Claude Code login yet' in err and everything() == before and saved_logins() == full, (names, cmd, err)
+        rc, out = run(root, state, 'switch', uid(B)[:8])
+        assert rc == 0 and 'nothing to switch' in out and everything() == before, (names, out)
+    edit_config(**{'oauth:tokenCacheV3': 'x'})
+    before = everything()
+    assert quiet('switch', uid(A)[:8])[0] == 2 and everything() == before, 'a new name for the login cache is an unknown format, not "signed out"'
+    login_as(B, 'B')
+    edit_config(**{'oauth:tokenCache': 'tc-B', 'oauth:tokenCacheV2': 'tc2-B'})
+    # ── a write that fails: say what happened instead of a traceback, and which backup undoes it ──
+    session(root, B, '99999999', time.time(), title='w')
+    real_atomic = cas.atomic_write
+
+    def full_disk(path, *a):
+        if os.path.basename(path).startswith('local_'):
+            raise OSError(28, 'No space left on device')
+        return real_atomic(path, *a)
+    cas.atomic_write = full_disk
+    try:
+        rc, err = quiet('sync')
+        assert rc == 3 and f'cdswap restore {cas.backups(state)[-1]}' in err, err
+    finally:
+        cas.atomic_write = real_atomic
+    assert run(root, state)[0] == 0
     # ── Remote Control: the conversation files are shared, so after a switch their last link must not be another account's ──
     proj, reg = os.path.join(tmp, 'claude-home', 'projects'), os.path.join(tmp, 'claude-home', 'sessions')
     os.makedirs(os.path.join(proj, '-p'))
     os.makedirs(reg)
-    cas.PROJECTS = proj   # never the real conversations
+    cas.PROJECTS = proj
 
     def link(cli, cid, acct=None, **kw):
         return json.dumps({'type': 'bridge-session', 'sessionId': cli, 'bridgeSessionId': cid, 'lastSequenceNum': 0, **kw,
@@ -461,6 +642,14 @@ def main():
     assert run(root, state, 'switch', '1')[0] == 0 and open(log, encoding='utf-8').read().endswith('switch 1\nswitch 1\n'), 'app already on the target: the terminal is still aligned'
     rc, out = run(root, state, 'switch', uid(B)[:8])
     assert rc == 0 and 'has no cswap number' in out and login_state()[:2] == (uid(B), 'tc2-B'), out
+    asked, real_confirm = [], cas.confirm
+    cas.confirm = lambda msg: asked.append(msg)
+    try:
+        for x in ('1', uid(E)[:8], uid(C)[:8]):
+            assert cas.main(['switch', x, '--root', root, '--state', state, '--no-app']) == 1
+    finally:
+        cas.confirm = real_confirm
+    assert ['terminal cswap switches too' in m for m in asked] == [True, True, False], 'only promised when the account has a cswap number'
     assert run(root, state, 'link-cli', 'off')[0] == 0 and cas.settings(state)['link_cli'] is False
     assert 'only the app switches' in run(root, state, 'link-cli')[1]
     cas.ZH = True                                                        # Chinese locale: same message in Traditional Chinese
@@ -758,10 +947,8 @@ def main():
         return real(p_, *a)
     cas.atomic_write = failing
     try:
-        run(r, sd)
-        raise AssertionError('should have failed')
-    except OSError:
-        pass
+        with redirect_stderr(io.StringIO()):
+            assert run(r, sd)[0] == 3, 'should have failed'
     finally:
         cas.atomic_write = real
     assert run(r, sd)[0] == 0
