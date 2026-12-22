@@ -110,6 +110,8 @@ async def scenario():
         assert os.path.exists(os.path.join(root, B, OB, 'local_11111111-0000-0000-0000-000000000000.json')), 'pressing y must really sync'
         await pilot.press('enter')
         await wait(pilot, lambda: 'all accounts in sync' in app.status_line, 'status updates after sync')
+        assert app.plan['relink'] == 0 and 'relink' not in app.status_line
+        assert '2 sessions cut off from the phone: run cdswap sync --relink' in T.sync_status({**app.plan, 'relink': 2}), 'the advice also shows in the UI'
 
         await pilot.press('r')
         await wait(pilot, lambda: len(menu_labels(app)) == 2, 'restore menu (one backup + back)')

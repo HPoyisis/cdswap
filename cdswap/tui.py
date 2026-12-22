@@ -51,6 +51,8 @@ def sync_status(p):
     if p['conflicts']:
         parts.append(f"{len(p['conflicts'])} to decide")
     status = f"sync needed · {' · '.join(parts)}   press y to sync" if parts else 'all accounts in sync'
+    if p.get('relink'):
+        status += f"\n{p['relink']} session{'s' if p['relink'] > 1 else ''} cut off from the phone: run cdswap sync --relink in a terminal"
     n = p.get('importable')   # terminal sessions detected by the app itself: imported from the app menu; cdswap does not write them
     return status + (f"\n{n} terminal session{'s' if n > 1 else ''} to import: Troubleshooting › Import Claude Code CLI Sessions…"
                      if n else '')
@@ -289,7 +291,7 @@ class CdswapApp(CswapApp):
                       for a, d in homes.items()}
             full = cdswap.plan_now(self.root, self.state_dir)
             # Keep only the summary the screen needs: the full plan carries every session's data (a few hundred MB) and must not stay resident
-            p = {k: full[k] for k in ('count', 'conflicts')}
+            p = {k: full[k] for k in ('count', 'conflicts', 'relink')}
             p['pending'] = bool(full['writes'] or full['removes'])
             p['importable'] = cdswap.importable_cli()
             del full

@@ -517,13 +517,15 @@ def main():
     login_as(A, 'A')
     # the app's own cookie file lost its content: the good snapshot is not replaced with it
     assert run(root, state, 'add')[0] == 0 and saved_logins() == full
-    for data in (b'', bytes(4096)):
-        with open(ck, 'wb') as f:
-            f.write(data)
+    for data in (b'', bytes(4096), None):   # None: it is gone, while the app still has the tokens
+        os.remove(ck)
+        if data is not None:
+            with open(ck, 'wb') as f:
+                f.write(data)
         before = snap(app)
         for cmd in (('switch', uid(B)[:8]), ('add',), ('add', '--new')):
             rc, err = quiet(*cmd)
-            assert rc == 2 and 'cookie file has no content' in err and snap(app) == before and saved_logins() == full, (cmd, err)
+            assert rc == 2 and 'cookie file is missing or has no content' in err and snap(app) == before and saved_logins() == full, (cmd, err)
     login_as(A, 'A')
     assert run(root, state, 'switch', uid(B)[:8])[0] == 0 and login_state() == on_b and saved_logins() == full, 'repaired'
     # one of the app's two login records can't be read: name it and stop, no traceback
@@ -977,7 +979,7 @@ def main():
     assert cas.load_state(rstate)['remote_local'] is True, 'a first sync has nothing to clear'
     assert not cas.plan(rroot, cas.load_state(rstate))['writes']
     st = cas.load_state(rstate)   # state written by an older version: links were copied everywhere, clear them once in every account
-    del st['remote_local']
+    del st['remote_local'], st['owners']
     cas.save_state(rstate, st)
     before = snap(rapp)
     rc, out = run(rroot, rstate)
@@ -1001,7 +1003,7 @@ def main():
         session(oroot, x, '44444444', t0, title='odd', lastActivityAt=100, bridgeSessionIds=['session_01AAAAk4'])
     assert run(oroot, ostate)[0] == 0
     st = cas.load_state(ostate)
-    del st['remote_local'], st['old_links']   # as 0.1.4 left it
+    del st['remote_local'], st['old_links'], st['owners']   # as 0.1.4 left it
     cas.save_state(ostate, st)
     assert run(oroot, ostate)[0] == 0
     links = lambda x, n: get(oroot, x, J[n]).get('bridgeSessionIds')
@@ -1009,9 +1011,9 @@ def main():
     kept = cas.load_state(ostate)['old_links']
     assert kept[S['11111111']] == mix and S['33333333'] not in kept, f'the clearing remembers what it took away: {kept}'
     st = cas.load_state(ostate)
-    del st['old_links']   # as 0.1.5 left it: only the backup still has the links
+    del st['old_links'], st['owners']   # as 0.1.5 left it: only the backup still has the links
     cas.save_state(ostate, st)
-    assert cas.cleared_links(ostate, tuple(cas.backups(ostate))) == kept, 'read from the backup of the clearing sync'
+    assert cas.cleared_links(ostate, tuple(cas.backups(ostate))) == (kept, {}), 'read from the backup of the clearing sync'
     assert not cas.plan_now(oroot, ostate)['writes'], 'nobody has a new link yet, so nobody can claim an old one'
     put(oroot, A, J['11111111'], {**get(oroot, A, J['11111111']), 'bridgeSessionIds': ['session_01AAAAn9']})
     put(oroot, A, J['44444444'], {**get(oroot, A, J['44444444']), 'bridgeSessionIds': [{'id': 'new format'}]})
@@ -1028,9 +1030,9 @@ def main():
     assert run(oroot, ostate)[0] == 0
     assert links(B, '11111111') == ['session_01BBBBk1'] and not links(B, '22222222'), 'another account claims its own later'
     st = cas.load_state(ostate)
-    del st['old_links']
+    del st['old_links'], st['owners']
     cas.save_state(ostate, st)
-    assert len(cas.backups(ostate)) >= 3 and cas.cleared_links(ostate, tuple(cas.backups(ostate))) == kept, 'newer backups are passed over'
+    assert len(cas.backups(ostate)) >= 3 and cas.cleared_links(ostate, tuple(cas.backups(ostate))) == (kept, {}), 'newer backups are passed over'
     put(oroot, B, J['22222222'], {**get(oroot, B, J['22222222']), 'bridgeSessionIds': ['session_01AAAAz1']})
     put(oroot, A, J['33333333'], {**get(oroot, A, J['33333333']), 'bridgeSessionIds': ['session_01AAAAn8']})
     put(oroot, A, J['11111111'], {k: v for k, v in get(oroot, A, J['11111111']).items() if k != 'bridgeSessionIds'})
@@ -1044,14 +1046,14 @@ def main():
                 session(r, x, k, t0, title=k, lastActivityAt=100, bridgeSessionIds=[f'session_{n}{k[0]}', f'session_01BBBB{k[0]}'])
         assert run(r, st_dir)[0] == 0
         old = cas.load_state(st_dir)
-        for k in ('remote_local', 'old_links'):
+        for k in ('remote_local', 'old_links', 'owners'):
             del old[k]
         cas.save_state(st_dir, old)
         return r, st_dir, lambda x, k: get(r, x, J[k]).get('bridgeSessionIds')
 
     def forget(st_dir):   # as 0.1.5 left the state
         old = cas.load_state(st_dir)
-        cas.save_state(st_dir, {k: v for k, v in old.items() if k != 'old_links'})
+        cas.save_state(st_dir, {k: v for k, v in old.items() if k not in ('old_links', 'owners')})
 
     def relink(r, x, k, i):   # the app makes a new link
         d = get(r, x, J[k])
@@ -1090,6 +1092,11 @@ def main():
     for x in (A, B):   # nobody has a new link any more
         put(r, x, J['11111111'], {k: v for k, v in get(r, x, J['11111111']).items() if k != 'bridgeSessionIds'})
         put(r, x, J['22222222'], {k: v for k, v in get(r, x, J['22222222']).items() if k != 'bridgeSessionIds'})
+    p = cas.plan_now(r, sd)['final']   # what earlier links showed is remembered: each account still gets its own
+    assert [p[uid(x)][S['22222222']].get('bridgeSessionIds') for x in (A, B)] == [['session_01AAAA2'], ['session_01BBBB2']]
+    st = cas.load_state(sd)
+    del st['owners']
+    cas.save_state(sd, st)
     assert run(r, sd)[0] == 0 and not of(A, '22222222') and not of(B, '22222222'), 'its old links teach nothing after the marker is gone either'
 
     # the clearing was interrupted and run again: both backups count, also when this version reads them after 0.1.5
@@ -1112,7 +1119,7 @@ def main():
     full = {S[k]: [f'session_01AAAA{k[0]}', f'session_01BBBB{k[0]}'] for k in ('11111111', '22222222', '33333333')}
     assert cas.load_state(sd)['old_links'] == full, cas.load_state(sd)['old_links']
     forget(sd)
-    assert cas.cleared_links(sd, tuple(cas.backups(sd))) == full
+    assert cas.cleared_links(sd, tuple(cas.backups(sd))) == (full, {})
 
     # the first run is undone after the backup of the clearing is gone: the restore's own backup still knows the links
     relink(r, A, '11111111', 'session_01AAAAn')
@@ -1133,7 +1140,7 @@ def main():
         os.makedirs(os.path.join(sd, 'backups', n))
         with open(os.path.join(sd, 'backups', n, 'manifest.json'), 'w', encoding='utf-8') as f:
             f.write(text)
-    assert run(r, sd, 'sync', '--dry-run')[0] == 0 and cas.cleared_links(sd, tuple(cas.backups(sd)))[S['22222222']]
+    assert run(r, sd, 'sync', '--dry-run')[0] == 0 and cas.cleared_links(sd, tuple(cas.backups(sd)))[0][S['22222222']]
 
     # first install on 0.1.5: nothing was cleared, so the first backup holds live links, not old ones
     r, sd = os.path.join(tmp, 'first', 'Claude', 'claude-code-sessions'), os.path.join(tmp, 'first', 'state')
@@ -1141,8 +1148,284 @@ def main():
     session(r, B, '11111111', t0, title='x', lastActivityAt=200, bridgeSessionIds=['session_01BBBB1'])
     assert run(r, sd)[0] == 0 and len(cas.backups(sd)) == 1
     forget(sd)
-    assert cas.cleared_links(sd, tuple(cas.backups(sd))) == {}
+    assert cas.cleared_links(sd, tuple(cas.backups(sd))) == ({}, {})
     assert ' plan(' not in inspect.getsource(cas.main), 'main() plans only through plan_now(), or the cleared links are lost for good'
+
+    # ── sessions started from the phone: the app finds them only through remoteControlSpawn ──
+    def spawn(i, **kw):
+        return {'ccrSessionId': i, 'folder': '/x', 'rcChild': False, 'createdByProgram': False, **kw}
+
+    def phone(name, upto='0.1.4', known=True):
+        """An account pair as `upto` left it. 1 and 2 were started from A's phone; 3 is an ordinary session."""
+        r, sd = os.path.join(tmp, name, 'Claude', 'claude-code-sessions'), os.path.join(tmp, name, 'state')
+        for x in (A, B):   # 0.1.4 copied the fields to every account
+            for k, i in (('11111111', 'cse_01AAAAp1'), ('22222222', 'cse_01AAAAp2')):
+                session(r, x, k, t0, title=f'phone {k[0]}', createdAt=1000, lastActivityAt=100, bridgeSessionIds=[i], remoteControlSpawn=spawn(i))
+            session(r, x, '33333333', t0, title='plain', lastActivityAt=100)
+        assert run(r, sd)[0] == 0
+        st = cas.load_state(sd)
+        for k in ('remote_local', 'old_links', 'old_spawns', 'owners'):
+            del st[k]
+        cas.save_state(sd, st)
+        if upto != '0.1.4':   # 0.1.5 and 0.1.6 cleared the fields and kept no note of remoteControlSpawn
+            assert run(r, sd)[0] == 0 and not any(set(get(r, x, J[k])) & set(cas.REMOTE_LOCAL) for x in (A, B) for k in ('11111111', '22222222'))
+            st = cas.load_state(sd)
+            for k in ('old_spawns', 'owners') + (('old_links',) if upto == '0.1.5' else ()):
+                del st[k]
+            cas.save_state(sd, st)
+        if known:   # a link made in A since, so A's IDs are known
+            put(r, A, J['33333333'], {**get(r, A, J['33333333']), 'bridgeSessionIds': ['session_01AAAAn']})
+        return r, sd, lambda x, k: {f: v for f, v in (get(r, x, f'local_{uid(k)}.json') or {}).items() if f in cas.REMOTE_LOCAL}
+
+    def bound_to(r, x, i):   # as the app looks it up: the local session that gets a message from the phone
+        d = os.path.dirname(path(r, x, 'x'))
+        all_ = [json.load(open(os.path.join(d, n), encoding='utf-8')) for n in sorted(os.listdir(d)) if n.startswith('local_')]
+        return [s['sessionId'] for s in all_ if cas.spawn_id(s.get('remoteControlSpawn')) == cas.bare(i)]
+
+    def later():
+        return int(time.time() * 1000) + 5000
+
+    phone1 = {'bridgeSessionIds': ['cse_01AAAAp1'], 'remoteControlSpawn': spawn('cse_01AAAAp1')}
+    for upto in ('0.1.5', '0.1.6'):
+        r, sd, of = phone('phone-' + upto, upto)
+        assert bound_to(r, A, 'cse_01AAAAp1') == [], 'the clearing broke it'
+        before = snap(r)
+        rc, out = run(r, sd)
+        assert rc == 0 and '2 session(s) started from the phone' in out and '--relink' not in out, out
+        assert of(A, '11111111') == phone1 and bound_to(r, A, 'cse_01AAAAp2') == [S['22222222']], of(A, '11111111')
+        assert not of(B, '11111111') and not of(B, '22222222'), 'never in the other account'
+        p = cas.plan_now(r, sd)
+        assert not p['writes'] and not p['notes'], p['notes']
+        assert run(r, sd, 'restore')[0] == 0 and snap(r) == before
+
+    r, sd, of = phone('phone-unknown', '0.1.6', known=False)
+    p = cas.plan_now(r, sd)
+    assert not p['writes'] and p['state']['old_spawns'].keys() == {S['11111111'], S['22222222']}, 'not sure whose yet: kept for later'
+    cas.save_state(sd, p['state'])
+    for b in cas.backups(sd):
+        shutil.rmtree(os.path.join(sd, 'backups', b))
+    put(r, A, J['33333333'], {**get(r, A, J['33333333']), 'bridgeSessionIds': ['session_01AAAAn']})
+    assert run(r, sd)[0] == 0 and of(A, '11111111') == phone1, 'also when the backups are gone by then'
+
+    # the app opened a second session for 1's messages, and Remote Control was turned on by hand in 2
+    r, sd, of = phone('phone-second', '0.1.6', known=False)
+    twin = {'bridgeSessionIds': ['cse_01AAAAp1'], 'remoteControlSpawn': spawn('cse_01AAAAp1'), 'pinCopyId': 'cse_01AAAAp1'}
+    session(r, A, '55555555', t0 + 9, title='phone 1', lastActivityAt=900, completedTurns=1, **twin)
+    put(r, A, J['22222222'], {**get(r, A, J['22222222']), 'bridgeSessionIds': ['session_01AAAAy'], 'remoteControlUserEnabled': True, 'cloudSpawnedTasks': ['t']})
+    rc, out = run(r, sd)
+    assert rc == 0 and '"phone 1", "phone 2"' in out and 'cdswap sync --relink' in out, out
+    assert of(A, '55555555') == twin and not of(A, '11111111') and 'remoteControlSpawn' not in of(A, '22222222'), 'only the user can say which one to keep'
+    assert not of(B, '55555555') and get(r, B, J['55555555'])['title'] == 'phone 1'
+    assert not cas.plan_now(r, sd)['writes'], 'a switch and the UI never take the messages away from the second session'
+    before = snap(r)
+    assert run(r, sd, 'sync', '--relink', '--dry-run')[0] == 0 and snap(r) == before
+    rc, out = run(r, sd, 'sync', '--relink')
+    assert rc == 0 and '2 session(s) started from the phone' in out and 'old cloud copies' not in out, 'both were listed already: ' + out
+    assert of(A, '11111111') == phone1 and bound_to(r, A, 'cse_01AAAAp1') == [S['11111111']], 'exactly one session gets the messages: the original'
+    assert of(A, '22222222') == {'bridgeSessionIds': ['session_01AAAAy', 'cse_01AAAAp2'], 'remoteControlSpawn': spawn('cse_01AAAAp2'), 'cloudSpawnedTasks': ['t']}, of(A, '22222222')
+    d = get(r, A, J['55555555'])
+    assert d['completedTurns'] == 1 and d['title'] == 'phone 1' and of(A, '55555555') == {'bridgeSessionIds': []}, 'the second one stays, as an ordinary session'
+    assert not cas.plan_now(r, sd)['writes'] and not cas.plan_now(r, sd, True)['writes'] and not cas.plan_now(r, sd)['notes']
+    assert run(r, sd, 'restore')[0] == 0 and snap(r) == before
+
+    real_state = (cas.DEFAULT_ROOT, cas.PROJECTS, cas.app_running, cas.app_elsewhere, cas.do_quit, cas.open_app, cas.win_app_procs, os.environ.pop('CLAUDECODE', None))
+    try:   # the same with the app open: cdswap plans again after quitting it
+        cas.DEFAULT_ROOT, cas.PROJECTS, cas.app_running, cas.app_elsewhere = r, os.path.join(tmp, 'no-projects'), lambda: True, lambda: False
+        cas.do_quit, cas.open_app, cas.win_app_procs = lambda: True, lambda: None, lambda: []
+        with redirect_stdout(io.StringIO()):
+            assert cas.main(['sync', '--relink', '-y', '--root', r, '--state', sd]) == 0
+        assert of(A, '11111111') == phone1 and of(A, '55555555') == {'bridgeSessionIds': []}
+    finally:
+        cas.DEFAULT_ROOT, cas.PROJECTS, cas.app_running, cas.app_elsewhere, cas.do_quit, cas.open_app, cas.win_app_procs = real_state[:7]
+        if real_state[7] is not None:
+            os.environ['CLAUDECODE'] = real_state[7]
+
+    # nothing but the second session shows whose the phone's conversation is
+    r, sd, of = phone('phone-only', '0.1.6', known=False)
+    session(r, A, '55555555', t0 + 9, title='phone 1', lastActivityAt=900, **twin)
+    assert run(r, sd)[0] == 0 and not of(A, '11111111') and of(A, '22222222')['remoteControlSpawn'] == spawn('cse_01AAAAp2')
+    assert run(r, sd, 'sync', '--relink')[0] == 0 and of(A, '11111111') == phone1 and not of(B, '11111111')
+    cas.save_state(sd, {})
+    assert cas.plan_now(r, sd)['state']['old_spawns'].keys() == {S['11111111'], S['22222222']}, 'read from the backups again when the state is lost'
+
+    # deleted in A and still used in B: never cleared, so B still has A's marker. It must not teach that A's IDs are B's
+    r, sd, of = phone('phone-conflict', known=False)
+    os.remove(path(r, A, J['11111111']))
+    put(r, A, 'deleted_' + uid('11111111'), 150)
+    put(r, B, J['11111111'], {**get(r, B, J['11111111']), 'lastActivityAt': 200})
+    assert run(r, sd)[0] == 0 and of(B, '11111111') == phone1
+    os.remove(path(r, A, 'deleted_' + uid('11111111')))
+    p = cas.plan_now(r, sd)
+    assert p['owner'] == {} and not set(p['final'][uid(B)][S['22222222']]) & set(cas.REMOTE_LOCAL), p['owner']
+
+    # the original is gone, or its links have a format we don't know: the second session keeps the messages
+    for change in ('deleted', 'odd', 'two accounts'):
+        r, sd, of = phone('phone-' + change, '0.1.6', known=False)
+        session(r, A, '55555555', t0 + 9, title='phone 1', lastActivityAt=900, **twin)
+        if change == 'deleted':
+            os.remove(path(r, A, J['11111111']))
+            put(r, A, 'deleted_' + uid('11111111'), 9999)
+        elif change == 'odd':
+            put(r, A, J['11111111'], {**get(r, A, J['11111111']), 'bridgeSessionIds': [{'id': 1}]})
+        else:
+            put(r, B, J['33333333'], {**get(r, B, J['33333333']), 'bridgeSessionIds': ['session_01AAAAz']})
+        assert run(r, sd, 'sync', '--relink')[0] == 0 and of(A, '55555555') == twin and bound_to(r, A, 'cse_01AAAAp1') == [S['55555555']], change
+
+    # the clearing hit the second session too (it was undone or interrupted, then run again): the oldest one is the original, whatever its name
+    for second in ('00000000', '55555555'):
+        for extra in ((), ('--relink',)):
+            r, sd, of = phone('phone-same' + second + ''.join(extra), known=False)
+            for x in (A, B):
+                session(r, x, second, t0, title='phone 1', createdAt=2000, lastActivityAt=900, **twin)
+            assert run(r, sd)[0] == 0 and not of(A, '11111111') and not of(A, second) and len(cas.load_state(sd)['old_spawns']) == 3
+            put(r, A, J['33333333'], {**get(r, A, J['33333333']), 'bridgeSessionIds': ['session_01AAAAn']})
+            rc, out = run(r, sd, 'sync', *extra)
+            assert rc == 0 and bound_to(r, A, 'cse_01AAAAp1') == [S['11111111']] and '--relink' not in out, (second, extra, out)
+            p = cas.plan_now(r, sd, bool(extra))
+            assert not p['writes'] and not p['notes'], (second, extra, p['notes'])
+
+    # the backup from before the clearing is gone: the second session still has the marker
+    r, sd, of = phone('phone-rotated', '0.1.6', known=False)
+    for b in cas.backups(sd):
+        shutil.rmtree(os.path.join(sd, 'backups', b))
+    session(r, A, '55555555', t0 + 9, title='phone 1', createdAt=later(), lastActivityAt=900, **twin)
+    rc, out = run(r, sd)
+    assert rc == 0 and '"phone 1"' in out and '"phone 2"' not in out and '--relink' in out and cas.load_state(sd)['old_spawns'] == {}, out
+    assert run(r, sd, 'sync', '--relink')[0] == 0 and of(A, '11111111') == phone1 and of(A, '55555555') == {'bridgeSessionIds': []}
+    p = cas.plan_now(r, sd)
+    assert not p['writes'] and not p['notes'] and p['relink'] == 0, p['notes']
+
+    # the user deletes the second session instead: what it showed is remembered, so the original gets its messages back
+    r, sd, of = phone('phone-gone', '0.1.6', known=False)
+    session(r, A, '55555555', t0 + 9, title='phone 1', createdAt=later(), lastActivityAt=900, **twin)
+    assert run(r, sd)[0] == 0 and not of(A, '11111111')
+    os.remove(path(r, A, J['55555555']))
+    put(r, A, 'deleted_' + uid('55555555'), later())
+    rc, out = run(r, sd)
+    assert rc == 0 and of(A, '11111111') == phone1 and not of(B, '11111111') and '1 session(s) started from the phone' in out, out
+
+    # B has a copy of A's link (0.1.4's first sync was interrupted): nobody's while it lasts, but that isn't remembered
+    r, sd, of = phone('phone-mixup', '0.1.6')
+    put(r, B, J['33333333'], {**get(r, B, J['33333333']), 'bridgeSessionIds': ['session_01AAAAz']})
+    assert run(r, sd)[0] == 0 and not of(A, '11111111') and not of(B, '11111111') and '01AAAA' not in cas.load_state(sd)['owners']
+    put(r, B, J['33333333'], {**get(r, B, J['33333333']), 'bridgeSessionIds': []})
+    assert run(r, sd)[0] == 0 and of(A, '11111111') == phone1 and not of(B, '11111111')
+    assert cas.load_state(sd)['owners']['01AAAA'] == uid(A)
+    put(r, B, J['33333333'], {**get(r, B, J['33333333']), 'bridgeSessionIds': ['session_01AAAAz']})
+    assert run(r, sd)[0] == 0 and cas.load_state(sd)['owners']['01AAAA'] == uid(A), 'a mix-up does not erase what was certain'
+
+    # --relink stops halfway: the marker is never nowhere, the next sync says so, and --relink finishes it
+    for second in ('00000000', '55555555'):
+        for backed in (True, False):
+            for stop in (1, 2, 3):
+                r, sd, of = phone(f'phone-stop{second}{backed}{stop}', '0.1.6', known=False)
+                if not backed:
+                    for b in cas.backups(sd):
+                        shutil.rmtree(os.path.join(sd, 'backups', b))
+                session(r, A, second, t0 + 9, title='phone 1', createdAt=later(), lastActivityAt=900, **twin)
+                real, left = cas.atomic_write, [stop]
+
+                def stops(p_, *a):
+                    if os.path.basename(p_).startswith('local_'):
+                        left[0] -= 1
+                        if left[0] < 0:
+                            raise OSError('held by another program')
+                    return real(p_, *a)
+                cas.atomic_write = stops
+                try:
+                    with redirect_stderr(io.StringIO()):
+                        stopped = run(r, sd, 'sync', '--relink')[0]
+                finally:
+                    cas.atomic_write = real
+                assert bound_to(r, A, 'cse_01AAAAp1'), (second, backed, stop)
+                rc, out = run(r, sd)
+                assert rc == 0 and ('run: cdswap sync --relink' in out) == (stopped != 0), (second, backed, stop, stopped, out)
+                rc, out = run(r, sd, 'sync', '--relink')
+                assert rc == 0 and bound_to(r, A, 'cse_01AAAAp1') == [S['11111111']] and of(A, second) == {'bridgeSessionIds': []}, (second, backed, stop, out)
+                p = cas.plan_now(r, sd)
+                assert not p['writes'] and not p['notes'], (second, backed, stop, p['notes'])
+
+    # what the account set itself since the clearing stays when the marker comes back
+    r, sd, of = phone('phone-own', '0.1.6')
+    mine = {'remoteControlUserEnabled': False, 'cloudSpawnedTasks': ['t'], 'envScopeId': 'e'}
+    put(r, A, J['11111111'], {**get(r, A, J['11111111']), **mine})
+    assert run(r, sd)[0] == 0 and of(A, '11111111') == {**phone1, **mine}, of(A, '11111111')
+
+    # the clearing is still to come and there is a second session already: one run is enough, and only --relink moves anything
+    for extra in ((), ('--relink',)):
+        r, sd, of = phone('phone-both' + ''.join(extra), known=False)
+        session(r, A, '55555555', t0 + 9, title='phone 1', createdAt=later(), lastActivityAt=900, **twin)
+        rc, out = run(r, sd, 'sync', *extra)
+        assert rc == 0 and bound_to(r, A, 'cse_01AAAAp1') == [S['11111111' if extra else '55555555']] and ('run: cdswap sync --relink' in out) == (not extra), out
+        assert bound_to(r, A, 'cse_01AAAAp2') == [S['22222222']] and not cas.plan_now(r, sd, bool(extra))['writes'], extra
+
+    # the second session was deleted in B and is still used in A: it is left alone, so it keeps the messages
+    r, sd, of = phone('phone-left', '0.1.6', known=False)
+    session(r, A, '55555555', t0 + 9, title='phone 1', createdAt=later(), lastActivityAt=200, **twin)
+    assert run(r, sd)[0] == 0
+    os.remove(path(r, B, J['55555555']))
+    put(r, B, 'deleted_' + uid('55555555'), 300)
+    put(r, A, J['55555555'], {**get(r, A, J['55555555']), 'lastActivityAt': 400})
+    put(r, A, J['33333333'], {**get(r, A, J['33333333']), 'bridgeSessionIds': ['session_01AAAAn']})
+    for extra in ((), ('--relink',)):
+        rc, out = run(r, sd, 'sync', *extra)
+        assert rc == 0 and bound_to(r, A, 'cse_01AAAAp1') == [S['55555555']] and 'run: cdswap sync --relink' not in out, (extra, out)
+
+    # deleted in A and used on in B before the clearing, and A's deletion marker is gone: old, although no sync has recorded it
+    r, sd, of = phone('phone-unrecorded', known=False)
+    os.remove(path(r, A, J['11111111']))
+    st = cas.load_state(sd)
+    del st['sessions'][S['11111111']]
+    cas.save_state(sd, st)
+    assert run(r, sd)[0] == 0 and not any(of(x, k) for x in (A, B) for k in ('11111111', '22222222')), "A's links must not become B's"
+
+    # a session made since the last sync is in one account only, so its links are that account's own: the clearing leaves it alone
+    r, sd, of = phone('phone-fresh', known=False)
+    new = {'bridgeSessionIds': ['cse_01AAAAp6'], 'remoteControlSpawn': spawn('cse_01AAAAp6'), 'remoteControlUserEnabled': True}
+    session(r, A, '66666666', t0, title='new', createdAt=later(), lastActivityAt=100, **new)
+    rc, out = run(r, sd)
+    assert rc == 0 and of(A, '66666666') == new and not of(B, '66666666'), of(A, '66666666')
+    assert '2 session(s) started from the phone' in out and 'clearing the cloud links' not in out, 'no advice to turn on what works again'
+    assert of(A, '11111111') == phone1 and of(A, '22222222')['remoteControlSpawn'] == spawn('cse_01AAAAp2') and not of(B, '11111111'), 'and it shows whose the old ones are'
+    assert not cas.plan_now(r, sd)['writes'] and not cas.plan_now(r, sd)['notes']
+    r, sd, of = phone('phone-clear', known=False)
+    rc, out = run(r, sd)
+    assert rc == 0 and not of(A, '11111111') and cas.load_state(sd)['old_spawns'] == {S['11111111']: spawn('cse_01AAAAp1'), S['22222222']: spawn('cse_01AAAAp2')}
+    # made after the last sync by its date, but in both accounts: the clock was wrong, so nobody knows whose the links are
+    r, sd, of = phone('phone-clock', known=False)
+    for x in (A, B):
+        session(r, x, '66666666', t0, title='new', createdAt=later(), lastActivityAt=100, **new)
+    assert run(r, sd)[0] == 0 and not of(A, '66666666') and not of(B, '66666666')
+
+    # the original had a second link as well, and both are with other sessions now: it gets back the one it was started with
+    r, sd, of = phone('phone-two', '0.1.6', known=False)
+    st = cas.load_state(sd)
+    st['old_links'][S['11111111']].insert(0, 'cse_01AAAAa0')
+    cas.save_state(sd, st)
+    session(r, A, '55555555', t0 + 9, title='phone 1', createdAt=later(), lastActivityAt=900, **twin)
+    session(r, A, '66666666', t0 + 9, title='phone 1', createdAt=later(), lastActivityAt=900, bridgeSessionIds=['cse_01AAAAa0'], remoteControlSpawn=spawn('cse_01AAAAa0'))
+    assert run(r, sd, 'sync', '--relink')[0] == 0 and of(A, '11111111') == phone1
+    assert of(A, '55555555') == {'bridgeSessionIds': []} and bound_to(r, A, 'cse_01AAAAa0') == [f'local_{uid("66666666")}'], of(A, '66666666')
+
+    # deleted in A and used on in B, with a marker that its list of links doesn't have: it still teaches nothing
+    r, sd, of = phone('phone-odd-left', known=False)
+    os.remove(path(r, A, J['11111111']))
+    put(r, A, 'deleted_' + uid('11111111'), 150)
+    put(r, B, J['11111111'], {**get(r, B, J['11111111']), 'lastActivityAt': 200, 'bridgeSessionIds': []})
+    assert run(r, sd)[0] == 0 and run(r, sd)[0] == 0 and not of(B, '22222222'), of(B, '22222222')
+
+    # an empty ID is nobody's
+    r, sd, of = phone('phone-empty', '0.1.6', known=False)
+    cas.save_state(sd, {**cas.load_state(sd), 'old_links': {S['33333333']: ['cse_01AAAAn0']}, 'old_spawns': {}})
+    put(r, A, J['22222222'], {**get(r, A, J['22222222']), 'bridgeSessionIds': ['']})
+    for extra in ((), ('--relink',)):
+        assert run(r, sd, 'sync', *extra)[0] == 0 and not of(A, '33333333').get('remoteControlSpawn')
+
+    # a damaged field is no reason to stop
+    r, sd, of = phone('phone-damaged', '0.1.6', known=False)
+    for bad in (None, 'x', {}, {'ccrSessionId': 5}, []):
+        put(r, A, J['33333333'], {**get(r, A, J['33333333']), 'remoteControlSpawn': bad})
+        assert cas.plan_now(r, sd)['state']['old_spawns'] and cas.plan_now(r, sd, True)['final'][uid(A)][S['33333333']]['remoteControlSpawn'] == bad
 
     # ── missing app: friendly message, exit 2, and nothing created ──
     gone, err = os.path.join(tmp, 'no-app', 'claude-code-sessions'), io.StringIO()

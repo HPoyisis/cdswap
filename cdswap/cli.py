@@ -337,10 +337,22 @@ def link_ids(d):
     return v if isinstance(v, list) and all(isinstance(x, str) for x in v) else None
 
 
+SPAWN = 'remoteControlSpawn'
+REMOTE_SWITCHES = tuple(k for k in REMOTE_LOCAL if k.startswith('remoteControl') or k == 'pinCopyId')   # they belong to one cloud session
+
+
+def spawn_id(spawn):
+    """The cloud session a session was started from (phone or claude.ai), or ''. The app finds the local session for a message from the
+    phone only through this field: without it, it opens a second, empty session with the same title."""
+    v = spawn.get('ccrSessionId') if isinstance(spawn, dict) else None
+    return bare(v) if isinstance(v, str) else ''
+
+
 @functools.lru_cache(maxsize=1)
 def cleared_links(state_dir, bids):
-    """{sid: [cloud session IDs]} that the one-time clearing of 0.1.5 took away, read from the backups (bids, oldest first)."""
-    old = {}
+    """What the one-time clearing of 0.1.5 took away, read from the backups (bids, oldest first):
+    ({sid: [cloud session IDs]}, {sid: remoteControlSpawn})."""
+    old, spawns = {}, {}
 
     def add(sid, ids):
         have = old.setdefault(sid, [])
@@ -352,6 +364,7 @@ def cleared_links(state_dir, bids):
             st = man.get('state') or {}
             for sid, ids in (st.get('old_links') or {}).items():   # found by an earlier run whose state was then restored away
                 add(sid, ids)
+            spawns.update(st.get('old_spawns') or {})
             # Take every backup from before the clearing: an interrupted clearing leaves two, each with part of the links
             saved = man['saved'] if st.get('sessions') and not st.get('remote_local') else []
         except (OSError, ValueError, KeyError, TypeError, AttributeError):
@@ -363,12 +376,17 @@ def cleared_links(state_dir, bids):
             try:
                 with open(os.path.join(bdir, 'files', rel), 'rb') as f:
                     raw = f.read()
-                ids = link_ids(json.loads(raw)) if b'"bridgeSessionIds"' in raw else None
+                if b'"bridgeSessionIds"' not in raw and b'"remoteControlSpawn"' not in raw:
+                    continue
+                d = json.loads(raw)
+                ids = link_ids(d)
             except (OSError, ValueError, AttributeError):
                 continue
             if ids:
                 add(sid, ids)
-    return old
+            if spawn_id(d.get(SPAWN)):
+                spawns[sid] = d[SPAWN]
+    return old, spawns
 
 
 def all_links(copies):
@@ -376,17 +394,17 @@ def all_links(copies):
     return list(dict.fromkeys(i for c in copies.values() for i in link_ids(c['data']) or []))
 
 
-def plan_now(root, state_dir):
-    """plan() with the saved state, plus the links cleared by 0.1.5 if the state doesn't have them yet."""
+def plan_now(root, state_dir, relink=False):
+    """plan() with the saved state, plus what 0.1.5 cleared if the state doesn't have it yet."""
     state = load_state(state_dir)
-    if 'old_links' not in state:
-        state['cleared'] = cleared_links(state_dir, tuple(backups(state_dir)))
-    return plan(root, state)
+    if 'old_links' not in state or 'old_spawns' not in state:
+        state['cleared'], state['cleared_spawns'] = cleared_links(state_dir, tuple(backups(state_dir)))
+    return plan(root, state, relink)
 
 
-def plan(root, state):
+def plan(root, state, relink=False):
     if state.get('version') != STATE_VERSION:
-        state = {k: state[k] for k in ('old_links', 'cleared') if k in state}
+        state = {k: state[k] for k in ('old_links', 'cleared', 'old_spawns', 'cleared_spawns', 'owners') if k in state}
     prev = set(state.get('homes', {}))   # accounts in the last sync; a newly added account can't signal a deletion
     homes, skipped, warns = discover(root, state.get('homes', {}))
     pool = {}   # equal values shared across all accounts (see share())
@@ -401,7 +419,7 @@ def plan(root, state):
                  'remote_local': True}
     # Before 0.1.5 the REMOTE_LOCAL fields were copied to every account, so no copy shows which account owns its IDs:
     # clear them once in every account, after which each account keeps its own
-    reset_remote, cleared = bool(state.get('sessions')) and not state.get('remote_local'), 0
+    reset_remote = bool(state.get('sessions')) and not state.get('remote_local')
     for A in accts.values():
         removes += A['stale']
 
@@ -419,27 +437,95 @@ def plan(root, state):
     # old copy show up. IDs of one account share their first 6 characters (seen on 4 accounts, 2026-12-22): learn whose they are
     # from the links made since the clearing, and give each account only its own IDs back. A session that is deleted in one
     # account and still used in another was never cleared, so it teaches nothing; what it holds in the first run counts as old.
+    live = sids - set(tomb)
+    left = {sid for A in accts.values() for sid, c in A['sessions'].items() if sid in tomb and activity(c) > tomb[sid]}
     first = 'old_links' not in state
     old_links = dict(state.get('cleared' if first else 'old_links') or {})
-    relinked = 0
-    was, seen = {bare(i) for v in old_links.values() for i in v}, {}
+    old_spawns = dict(state.get('old_spawns' if 'old_spawns' in state else 'cleared_spawns') or {})
+
+    def copies_of(sid):
+        return {a: A['sessions'][sid] for a, A in accts.items() if sid in A['sessions']}
+
+    def born(sid):
+        return max([t for c in copies_of(sid).values() for t in [c['data'].get('createdAt')] if isinstance(t, (int, float))], default=0)
+    for sid in sorted(left) if first else []:   # never cleared: they must teach nothing even when the marker is gone one day
+        ids = list(dict.fromkeys(old_links.get(sid, []) + all_links(copies_of(sid))))
+        if ids:
+            old_links[sid] = ids
+    cleared = set()
+    for sid in sorted(live) if reset_remote else []:
+        copies = copies_of(sid)
+        if len(copies) == 1 and born(sid) > state.get('synced_at', float('inf')) * 1000:
+            continue   # made since the last sync: 0.1.4 never copied it, so its links are that account's own
+        if any(k in c['data'] for c in copies.values() for k in REMOTE_LOCAL):
+            cleared.add(sid)
+            ids = list(dict.fromkeys(old_links.get(sid, []) + all_links(copies)))
+            if ids:
+                old_links[sid] = ids
+            for c in sorted(copies.values(), key=activity):
+                if spawn_id(c['data'].get(SPAWN)):
+                    old_spawns[sid] = c['data'][SPAWN]
+
+    def remote(a, sid):   # the account's data of a session, for reading its Remote Control fields after the clearing
+        c = accts[a]['sessions'].get(sid)
+        return {} if c is None or sid in cleared else c['data']
+    was = {bare(i) for v in old_links.values() for i in v}
+    known = state.get('owners') or {}   # what taught it may be deleted since
+    seen = {k: {v} for k, v in known.items()}
+    holds = {a: {} for a in accts}   # {account: {cloud session: [sessions that get its messages]}}
     for a, A in accts.items():
-        for sid, c in A['sessions'].items():
-            for i in link_ids(c['data']) or [] if sid not in tomb and not reset_remote else []:
-                if bare(i) not in was:
-                    seen.setdefault(bare(i)[:6], set()).add(a)
+        for sid in A['sessions'].keys() & (live | left):
+            d = remote(a, sid)
+            x = spawn_id(d.get(SPAWN))
+            if x:
+                holds[a].setdefault(x, []).append(sid)
+            if sid in live:
+                ids = {bare(i) for i in link_ids(d) or []} - was
+                if x and x not in map(bare, old_links.get(sid, [])):   # the app got this message in this account, even if the ID is an old one
+                    ids.add(x)
+                for i in ids:
+                    seen.setdefault(i[:6], set()).add(a)
     owner = {k: min(v) for k, v in seen.items() if len(v) == 1}
+    # Which session was a cloud session started in? If several had its marker (the clearing hit a second session too), the oldest one.
+    origin, origins, oldest = {}, {}, sorted((old_links.keys() | old_spawns.keys()) & live, key=lambda s: (born(s), s))
+    for sid, xs in [(s, [spawn_id(old_spawns.get(s))]) for s in oldest] + [(s, map(bare, old_links.get(s, []))) for s in oldest]:
+        for x in xs:
+            if x and x not in origin:
+                origin[x] = sid
+                origins.setdefault(sid, []).append(x)
+    give, drop, split = {a: {} for a in accts}, {a: {} for a in accts}, []   # {account: {session: marker to get back / cloud session to let go}}
+    for a in accts:
+        for sid, xs in sorted(origins.items()):
+            d, mine = remote(a, sid), spawn_id(old_spawns.get(sid))
+            if SPAWN in d:   # nothing to give back, but an interrupted --relink leaves the second session its marker too
+                xs = [x for x in xs if x == spawn_id(d[SPAWN]) and len(holds[a][x]) > 1]
+            else:
+                xs = sorted((x for x in xs if owner.get(x[:6]) == a and (x == mine or x in holds[a])), key=lambda x: (x != mine, x))
+            if not xs:
+                continue
+            x = xs[0]
+            others = [o for o in holds[a].get(x, []) if o != sid]
+            if any(o not in live or link_ids(remote(a, o)) is None for o in [sid, *others]):
+                continue   # in use after it was deleted elsewhere, or a format we don't know: leave everything as it is
+            # Taken over by a second session, or a newer Remote Control link was made here: only the user can say which to keep
+            newer = SPAWN not in d and any(bare(i) not in map(bare, old_links.get(sid, [])) for i in link_ids(d))
+            if (others or newer) and not relink:
+                split.append(sid)
+                continue
+            give[a][sid] = d.get(SPAWN) or (old_spawns[sid] if x == mine else remote(a, others[0])[SPAWN])
+            drop[a].update(dict.fromkeys(others + [sid] * newer, x))
+            holds[a][x] = [sid]
+    moved = {a: {x for sid, x in drop[a].items() if sid not in give[a]} for a in accts}
+    relinked, last = 0, []   # last: the sessions that let go, written after the ones that get their marker back
     final = {a: {} for a in accts}   # each account's session data after apply; used to rebuild the archive list
     for sid in sorted(sids):
         copies = {a: A['sessions'][sid] for a, A in accts.items() if sid in A['sessions']}
         if sid in tomb:
-            if copies and max(activity(c) for c in copies.values()) > tomb[sid]:
+            if sid in left:
                 # new conversation after the deletion: leave it alone for the user to decide
                 conflicts.append((sid, max(copies.values(), key=activity)['data'].get('title') or ''))
                 for a, c in copies.items():
                     final[a][sid] = c['data']
-                if first and all_links(copies):   # these were never cleared: they must teach nothing even when the marker is gone one day
-                    old_links[sid] = list(dict.fromkeys(old_links.get(sid, []) + all_links(copies)))
                 continue
             for c in copies.values():
                 removes.append(c['path'])
@@ -470,29 +556,34 @@ def plan(root, state):
         sess_state[sid] = {f: merged[f] for f in STATE_FIELDS if f in merged}
         mtime = max(c['mtime_ns'] for c in copies.values())
         src = None   # the winning copy's file bytes, read once if some account gets it unchanged
-        if reset_remote and any(k in c['data'] for c in copies.values() for k in REMOTE_LOCAL):
-            cleared += 1
-            ids = list(dict.fromkeys(old_links.get(sid, []) + all_links(copies)))
-            if ids:
-                old_links[sid] = ids
         for a, A in accts.items():
             own = copies.get(a)
             new = dict(merged)
-            if own is None or reset_remote:
+            if own is None or sid in cleared:
                 for k in REMOTE_LOCAL:
                     new.pop(k, None)
             if own is not None:
-                for k in ACCOUNT_LOCAL + (() if reset_remote else REMOTE_LOCAL) + (('isStarred',) if a in held else ()):
+                for k in ACCOUNT_LOCAL + (() if sid in cleared else REMOTE_LOCAL) + (('isStarred',) if a in held else ()):
                     if k in own['data']:
                         new[k] = own['data'][k]
                     else:
                         new.pop(k, None)
             have = link_ids(new)
             if have is not None:
-                back = [i for i in old_links.get(sid, []) if owner.get(bare(i)[:6]) == a and bare(i) not in map(bare, have)]
+                back = [i for i in old_links.get(sid, []) if owner.get(bare(i)[:6]) == a and bare(i) not in map(bare, have)
+                        and sid in holds[a].get(bare(i), [sid])]
                 if back:
                     new['bridgeSessionIds'] = back + have   # the last one is the current one
-                    relinked += len(back)
+                    relinked += sum(bare(i) not in moved[a] for i in back)   # those the app lists already
+            if sid in drop[a]:   # these belong to the link that goes away, not to the one that comes back
+                for k in REMOTE_SWITCHES:
+                    new.pop(k, None)
+            if sid in drop[a] or sid in give[a]:
+                x = drop[a].get(sid) or spawn_id(give[a][sid])
+                new['bridgeSessionIds'] = [i for i in link_ids(new) if bare(i) != x]
+            if sid in give[a]:
+                new[SPAWN] = give[a][sid]
+                new['bridgeSessionIds'].append(new[SPAWN]['ccrSessionId'])   # the last one is the current one
             if own is not None:
                 if new == own['data']:
                     final[a][sid] = own['data']
@@ -506,16 +597,30 @@ def plan(root, state):
                 body = src
             else:
                 body = compact(new)
-            writes.append((os.path.join(A['dir'], sid + '.json'), body, (own or w)['mode'], mtime))
-    new_state['sessions'], new_state['old_links'] = sess_state, old_links
+            (last if sid in drop[a].keys() - give[a].keys() else writes).append((os.path.join(A['dir'], sid + '.json'), body, (own or w)['mode'], mtime))
+    writes += last
+    new_state['sessions'], new_state['old_links'], new_state['old_spawns'] = sess_state, old_links, old_spawns
+    new_state['owners'] = {**known, **owner}   # only what is certain: two accounts with one start may be a passing mix-up
+    respawned = {sid for g in give.values() for sid in g}
+    if respawned:
+        notes.append(t(f'Remote Control: {len(respawned)} session(s) started from the phone or claude.ai get their messages again',
+                       f'Remote Control：{len(respawned)} 個由手機或 claude.ai 開啟的 session 會重新收到那邊的訊息'))
+    if split:
+        titles = [next(final[a][sid].get('title') for a in accts if sid in final[a]) or sid for sid in dict.fromkeys(split)]
+        names = ', '.join(f'"{x[:40]}"' for x in titles)
+        notes.append(t(f'Remote Control: messages from the phone or claude.ai for {names} now go to another session. '
+                       'To send them to the original again, run: cdswap sync --relink (nothing is deleted)',
+                       f'Remote Control：手機或 claude.ai 傳給 {names} 的訊息，現在會送到另一個 session。'
+                       '要讓訊息回到原本的 session，請跑：cdswap sync --relink（不會刪除任何東西）'))
     if relinked:
         notes.append(t(f'Remote Control: linked {relinked} old cloud copies to their sessions again, so the app stops listing them separately',
                        f'Remote Control：把 {relinked} 個舊的雲端副本接回原本的 session，app 就不會再把它們另外列出來'))
-    if cleared:
-        notes.append(t(f'Remote Control: clearing the cloud links of {cleared} session(s) in every account, once. Older versions copied'
-                       " them to all accounts, so it can't be told which account owns them. Turn it on again with /remote-control where needed",
-                       f'Remote Control：一次清掉 {cleared} 個 session 在所有帳號的雲端連結。舊版把它們複製到每個帳號，'
-                       '已經分不出屬於哪個帳號；需要的 session 再打 /remote-control 重開'))
+    if cleared - respawned:
+        n = len(cleared - respawned)
+        notes.append(t(f'Remote Control: clearing the cloud links of {n} session(s) in every account, once, because older versions copied'
+                       ' them to all accounts. Turn it on again with /remote-control where needed',
+                       f'Remote Control：一次清掉 {n} 個 session 在所有帳號的雲端連結，因為舊版把它們複製到每個帳號；'
+                       '需要的 session 再打 /remote-control 重開'))
     for a, n in pins_held.items():
         notes.append(t(f"pins: account {a[:8]} hasn't run /cdswap-groups in the app yet, so its {n} pin change(s) are not synced"
                        ' (most likely old pins the app brought back). Run it once in that account and they will be used',
@@ -580,7 +685,7 @@ def plan(root, state):
     # ── sidebar groups: only record a template, write no files (see capture_groups) ──
     groups_note = capture_groups(root, homes, state, new_state)
 
-    return {'homes': homes, 'skipped': skipped, 'warns': warns, 'accts': accts, 'final': final, 'owner': owner, 'writes': writes,
+    return {'homes': homes, 'skipped': skipped, 'warns': warns, 'accts': accts, 'final': final, 'owner': owner, 'relink': len(set(split)), 'writes': writes,
             'removes': removes, 'conflicts': conflicts, 'count': count, 'sched_report': sched_report,
             'groups_note': groups_note, 'notes': notes, 'state': new_state}
 
@@ -687,9 +792,9 @@ def app_json(app_dir, name):
 
 
 def blank(p):
-    """After a power loss, a file that hadn't reached the disk yet can be empty or all zeros."""
+    """No usable cookie file: missing, or empty or all zeros because it hadn't reached the disk before a power loss."""
     if not os.path.exists(p):
-        return False
+        return True
     with open(p, 'rb') as f:
         return not f.read(16).strip(b'\0')
 
@@ -763,9 +868,9 @@ def save_login(app_dir, state_dir, acct):
         raise FormatError(t(f'config.json records {str(cfg.get("lastKnownAccountUuid"))[:8]}, not {acct[:8]}; not saving a login snapshot',
                             f'config.json 記的是 {str(cfg.get("lastKnownAccountUuid"))[:8]}、不是 {acct[:8]}，不存登入快照'))
     if blank(os.path.join(app_dir, LOGIN_FILES[1])):   # keep the previous snapshot, which may still be good
-        raise Damaged(t("the app's cookie file has no content (e.g. after a power loss), so there is no login to save. "
+        raise Damaged(t("the app's cookie file is missing or has no content (e.g. after a power loss), so there is no login to save. "
                         'Open the app, sign in if it asks, then run the same command again',
-                        'app 的 cookie 檔沒有內容（例如突然斷電），沒有登入可以存。請開啟 app，需要的話重新登入，再執行同一個指令'))
+                        'app 的 cookie 檔不見了或沒有內容（例如突然斷電），沒有登入可以存。請開啟 app，需要的話重新登入，再執行同一個指令'))
     mend_login(state_dir, acct)
     final = login_dir(state_dir, acct)
     old = final + '.old'   # keep the previous snapshot until the new one is in place
@@ -1334,6 +1439,7 @@ Commands:
                                    (no need to sign out in the app)
   cdswap sync                      sync sessions, archive and routines, and save the current account's sidebar groups as the template
   cdswap sync --dry-run            preview only; works while the app is open
+  cdswap sync --relink             also send messages from the phone back to the session they were started in (only when a sync asks for it)
   cdswap groups [--json]           the group template (the version for the current account; /cdswap-groups in the app uses it)
   cdswap link-cli [on|off]         when switching the app, also switch the terminal's cswap to the same account (default off)
   cdswap restore [backup-id]       undo a sync (default: the latest; a restore can itself be undone)
@@ -1365,6 +1471,7 @@ Commands:
   cdswap add --new                 加新帳號：存好目前的、在本機登出，app 重開停在登入畫面（不用在 app 按登出）
   cdswap sync                      同步 session／封存／routine，並記下目前帳號的側邊欄分組當範本
   cdswap sync --dry-run            只預覽，app 開著也可以
+  cdswap sync --relink             另外讓手機那邊的訊息回到原本的 session（同步時有提示才需要）
   cdswap groups [--json]           分組範本（套用到目前帳號的版本；app 裡打 /cdswap-groups 會用它）
   cdswap link-cli [on|off]         切 app 時終端機 cswap 也跟著切到同一個帳號（預設 off）
   cdswap restore [備份編號]        退回某次同步（預設最近一次；還原本身也能再撤銷）
@@ -1533,6 +1640,7 @@ def main(argv=None):
     ap.add_argument('--dry-run', action='store_true')
     ap.add_argument('--json', action='store_true')
     ap.add_argument('--new', action='store_true')
+    ap.add_argument('--relink', action='store_true')
     ap.add_argument('--applied', action='store_true')
     ap.add_argument('--applying', action='store_true')
     ap.add_argument('-y', '--yes', action='store_true')
@@ -1780,7 +1888,7 @@ def main(argv=None):
                     '切換完成。到 app 任一 session 打 /cdswap-groups 套用側邊欄分組。'), flush=True)
             return 0
 
-        p = plan_now(root, args.state)
+        p = plan_now(root, args.state, args.relink)
         report(p)
         if args.dry_run:
             print(t('(Preview only; no files were written)', '（預覽模式，沒有寫入任何檔）'))
@@ -1797,7 +1905,7 @@ def main(argv=None):
             closed = True
             if not do_quit():
                 return 3
-            p = plan_now(root, args.state)   # the app may have written files while quitting: plan again
+            p = plan_now(root, args.state, args.relink)   # the app may have written files while quitting: plan again
             print(t('— App closed; results after rescanning —', '— app 已關閉，重新掃描後的結果 —'))
             report(p)
         bid = apply(root, args.state, p['writes'], p['removes'], p['state'])
