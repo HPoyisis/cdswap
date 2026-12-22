@@ -86,7 +86,6 @@ cdswap switch 2           # 把 app 切到 2 號帳號
 | `cdswap sync` | 同步 session、封存、routine，並記下目前帳號的側邊欄分組當範本 |
 | `cdswap sync --dry-run` | 只預覽，不寫任何檔，app 開著也可以 |
 | `cdswap groups [--json]` | 顯示套用到目前帳號的分組與釘選範本（`/cdswap-groups` 用 `--json`） |
-| `cdswap groups --applying` | 目前帳號的釘選變動先不同步，直到 `--applied`（由 `/cdswap-groups` 在移動 session 前執行） |
 | `cdswap groups --applied` | 記下目前帳號的釘選已對齊範本（由 `/cdswap-groups` 執行） |
 | `cdswap link-cli [on\|off]` | 切 app 時終端機 `cswap` 也跟著切；不帶參數顯示目前設定（預設 off） |
 | `cdswap restore [備份編號]` | 退回某次同步或切換（預設最近一次）。還原前也會先備份，可以再撤銷 |
@@ -125,8 +124,8 @@ cdswap switch 2           # 把 app 切到 2 號帳號
 
 1. `cdswap switch`／`sync` 會記下**目前登入帳號**的分組當範本。
 2. 切到別的帳號後，在 app 任一個 Claude session 打 **`/cdswap-groups`**，Claude 會用 app 自己的側邊欄工具建立缺的分組、把 session 歸組（已封存的、掛在父 session 底下的會略過）。多出來的分組只列出，問過你才刪。
-3. 它也會套用**釘選**。新版 app（約 2026 年 12 月中起）直接讀 session 檔裡的釘選，所以同步過的釘選切過去就看得到；每個帳號第一次用新版開啟時，app 還會把那個帳號自己的舊釘選帶回來一次。另外 app 把已釘選的 session 移進分組時會順便取消釘選（就算它本來就在那個分組也一樣），還會把它從你排好的釘選順序裡拿掉，所以 `/cdswap-groups` 會先記下目前的釘選、只移動分組不對的 session、最後把範本的釘選和先前記下的一起釘回去。不得不移動的釘選會排到其他釘選下面，報告會列出是哪幾個，方便你拖回原位。這個帳號多出來的釘選只列出，問過你才取消。
-4. 還沒跑過 `/cdswap-groups` 的帳號，它的釘選變動**不會**同步到其他帳號（同步報告會提醒），免得舊釘選擴散。每個帳號只要跑過**一次**，之後改的釘選就會一直同步，再切換也不用重跑。只有 `/cdswap-groups` 正在移動 session 時會暫停同步，免得跑到一半中斷，把釘選在所有帳號都取消掉。
+3. 它也會套用**釘選**。新版 app（約 2026 年 12 月中起）直接讀 session 檔裡的釘選，所以同步過的釘選切過去就看得到；每個帳號第一次用新版開啟時，app 還會把那個帳號自己的舊釘選帶回來一次。把已釘選的 session 移進分組時，app 會取消它的釘選，還會把它從你排好的順序裡拿掉，所以 `/cdswap-groups` **不動已經釘選的 session**：不移動、也不重新釘選，只補釘範本裡還沒釘的（會排在其他釘選下面）。分組和範本不同的已釘選 session 會列在報告裡。這個帳號多出來的釘選只列出，問過你才取消。
+4. 還沒跑過 `/cdswap-groups` 的帳號，它的釘選變動**不會**同步到其他帳號（同步報告會提醒），免得舊釘選擴散。每個帳號只要跑過**一次**，之後改的釘選就會一直同步，再切換也不用重跑。
 5. 開新 session 的預設沒有對應的 app 工具，無法同步；需要的話在各帳號自己設定。
 
 `/cdswap-groups` 透過 Claude Code 的 Bash 工具執行 `cdswap groups --json` 和 `cdswap groups --applied`，所以 Claude Code 看得到的 `PATH` 裡要有 `cdswap`。

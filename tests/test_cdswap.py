@@ -308,11 +308,6 @@ def main():
     assert run(root, state, 'groups', '--applied')[0] == 0 and cas.load_state(state)['pins_ok'] == [uid(B)]
     star(B, P1, True)                                                    # /cdswap-groups re-pins P1, the user decides to keep P2
     assert run(root, state)[0] == 0 and get(root, A, P2 + '.json')['isStarred'] is True, 'pin changes after alignment must sync'
-    assert run(root, state, 'groups', '--applying')[0] == 0 and cas.load_state(state)['pins_ok'] == []
-    star(B, P1, False)                                                   # /cdswap-groups moved P1 (which unpins it) and was interrupted
-    assert run(root, state)[0] == 0 and get(root, A, P1 + '.json')['isStarred'] is True, 'unpins from an interrupted run must not spread'
-    star(B, P1, True)
-    assert run(root, state, 'groups', '--applied')[0] == 0
     star(B, P1, False)                                                   # a real unpin in B, then straight to A
     assert run(root, state, 'switch', uid(A)[:8])[0] == 0 and get(root, A, P1 + '.json')['isStarred'] is False
     assert cas.load_state(state)['pins_ok'] == [uid(B)], 'an aligned account stays trusted after a switch'
