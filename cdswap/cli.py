@@ -671,48 +671,86 @@ def print_importable():
                 f'終端機對話：app 偵測到 {n} 個還沒進側邊欄；到 {IMPORT_HINT}匯入，下次同步會補到其他帳號'))
 
 
-def plan_links(projects, acct, org, sessions):
-    """Remote Control lines to append for the account being switched to: [(conversation file, line)].
+def ls(d):
+    try:
+        return sorted(os.listdir(d))
+    except OSError:   # missing, not a folder, or not readable
+        return []
+
+
+def open_conversations(projects, wait=10):
+    """Conversations a running Claude Code still has open. The app's own processes can outlive it for a moment and write their
+    link again when they end, so wait for those first."""
+    reg, end = os.path.join(os.path.dirname(os.path.abspath(projects)), 'sessions'), time.time() + wait
+    while True:
+        found = {}   # conversation -> started by the app?
+        for f in ls(reg):
+            try:
+                d = read_json(os.path.join(reg, f))[1]
+                app = d.get('entrypoint') == 'claude-desktop'
+                if WIN:   # os.kill(pid, 0) would end the process there
+                    if app:
+                        continue
+                else:
+                    os.kill(d['pid'], 0)
+                found[d['sessionId']] = app
+            except (OSError, ValueError, KeyError, TypeError, AttributeError):   # that process is gone, or not a session entry
+                continue
+        if not any(found.values()) or time.time() > end:
+            return set(found)
+        time.sleep(0.5)
+
+
+def plan_links(projects, p, target):
+    """Remote Control lines to append for the account being switched to: [(conversation file, line)]. p is plan()'s result.
 
     Claude Code reconnects to the last 'bridge-session' line of a conversation file, and every account shares those files. If
     that line belongs to another account, the first try after a switch fails ("Previous session is unavailable"). A later line
-    wins, so append this account's own cloud session, or an empty one ("start a new one") if it has none.
+    wins, so repeat the target account's own latest line, or add an empty one ("start a new one") if the file has none.
+    The owner in a line can be wrong (Claude Code carries it over from an earlier line), so go by each account's own list of IDs.
     """
-    busy = set()   # conversations open in a terminal: Claude Code is writing to those files
-    reg = os.path.join(os.path.dirname(projects), 'sessions')
-    for f in os.listdir(reg) if os.path.isdir(reg) else []:
-        try:
-            d = json.loads(open(os.path.join(reg, f), 'rb').read())
-            if d.get('entrypoint') != 'claude-desktop':
-                busy.add(d.get('sessionId'))
-        except (OSError, ValueError, AttributeError):
-            continue
-    want = {d['cliSessionId']: d.get('bridgeSessionIds') or [] for d in sessions.values()
-            if d.get('cliSessionId') and not d.get('isArchived') and d['cliSessionId'] not in busy}
+    def bare(x):   # the app writes session_<id>, Claude Code writes cse_<id>
+        return x.split('_', 1)[-1]
+    try:
+        ids = {a: {bare(x) for d in f.values() for x in d.get('bridgeSessionIds') or []} for a, f in p['final'].items()}
+        want = {d['cliSessionId'] for d in p['final'][target].values() if d.get('cliSessionId') and not d.get('isArchived')}
+    except (TypeError, AttributeError) as e:
+        raise FormatError(f'bridgeSessionIds / cliSessionId: {e!r}')
+    own, known = ids[target], set().union(*ids.values())
+    want -= open_conversations(projects)
     out, head = [], b'{"type":"bridge-session",'
-    for folder in sorted(os.listdir(projects)) if os.path.isdir(projects) else []:
-        folder = os.path.join(projects, folder)
-        for name in sorted(os.listdir(folder)) if os.path.isdir(folder) else []:
+    for folder in ls(projects):
+        for name in ls(os.path.join(projects, folder)):
             cli, ext = os.path.splitext(name)
             if ext != '.jsonl' or cli not in want:
                 continue
-            path = os.path.join(folder, name)
+            path = os.path.join(projects, folder, name)
             try:
                 with open(path, 'rb') as f:   # ponytail: last 4 MB only (files reach 350 MB); Claude Code repeats the line, seen at most 2.9 MB from the end
                     f.seek(max(0, f.seek(0, 2) - LINK_TAIL))
                     tail = f.read()
             except OSError:   # e.g. a link to a drive that isn't connected
                 continue
-            try:
-                recs = [json.loads(head + x.split(b'\n', 1)[0]) for x in (b'\n' + tail).split(b'\n' + head)[1:]]
-                if not recs or not recs[-1]['bridgeSessionId'] or recs[-1].get('ownerAccountUuid') == acct:
+            recs = []
+            for x in (b'\n' + tail).split(b'\n' + head)[1:]:
+                try:
+                    recs.append(json.loads(head + x.split(b'\n', 1)[0]))
+                except ValueError:   # cut off by a crash
                     continue
-                own = [re.sub('^session_', 'cse_', x) for x in want[cli]][-1:]   # the app and Claude Code use different prefixes
-                new = {'type': 'bridge-session', 'sessionId': cli, 'bridgeSessionId': '', 'lastSequenceNum': 0}
-                if own:
-                    old = [r for r in recs if r['bridgeSessionId'] == own[0]][-1:] or [{'noHistoryBackfill': True}]
-                    new = {**new, **old[0], 'bridgeSessionId': own[0], 'ownerAccountUuid': acct, 'ownerOrganizationUuid': org}
-            except (ValueError, KeyError, TypeError) as e:
+            try:
+                recs = [r for r in recs if r['sessionId'] == cli]   # a fork's file can start with its parent's lines
+                if recs and recs[-1].get('ownerAccountUuid') == target and bare(recs[-1]['bridgeSessionId']) not in known:
+                    continue   # labelled as this account's and in nobody's list, e.g. made in a terminal: believe the label
+                mine = [r for r in recs if bare(r['bridgeSessionId']) in own][-1:]
+                if mine:
+                    new = {**mine[0], 'ownerAccountUuid': target, 'ownerOrganizationUuid': os.path.basename(p['homes'][target])}
+                    if new == recs[-1]:
+                        continue
+                elif not recs or not recs[-1]['bridgeSessionId']:
+                    continue
+                else:
+                    new = {'type': 'bridge-session', 'sessionId': cli, 'bridgeSessionId': '', 'lastSequenceNum': 0}
+            except (KeyError, TypeError, AttributeError) as e:
                 raise FormatError(f'{path}: {e!r}')
             out.append((path, compact(new)))
     return out
@@ -722,18 +760,38 @@ def add_links(links):
     """Append only: nothing already in a conversation file changes. The file keeps its time, so `claude --resume` keeps its order."""
     n = 0
     for path, line in links:
+        st = data = None
         try:
             st = os.stat(path)
             with open(path, 'rb') as f:
                 f.seek(-1, 2)
-                gap = b'' if f.read(1) == b'\n' else b'\n'
-            with open(path, 'ab') as f:
-                f.write(gap + line + b'\n')
-            os.utime(path, ns=(st.st_atime_ns, st.st_mtime_ns))
+                data = (b'' if f.read(1) == b'\n' else b'\n') + line + b'\n'
+            with open(path, 'ab', buffering=0) as f:
+                if f.write(data) != len(data):
+                    raise OSError(f'disk full? {path}')
             n += 1
         except OSError as e:
             print(t(f'  ⚠️ Remote Control link not updated: {e}', f'  ⚠️ Remote Control 連結沒有更新：{e}'))
+            if data:
+                undo_partial(path, st.st_size, data)
+        if data:
+            try:
+                os.utime(path, ns=(st.st_atime_ns, st.st_mtime_ns))
+            except OSError:
+                pass
     return n
+
+
+def undo_partial(path, size, data):
+    """Remove the start of a line that couldn't be written completely, or the next message would be glued to it."""
+    try:
+        with open(path, 'rb+') as f:
+            f.seek(size)
+            rest = f.read()
+            if rest and data.startswith(rest):   # never cut anything another program wrote
+                f.truncate(size)
+    except OSError:
+        pass
 
 
 def backups(state_dir):
@@ -1308,15 +1366,6 @@ def main(argv=None):
                 print(t(f'▸ Written (backup id {bid})', f'▸ 寫入（備份編號 {bid}）'), flush=True)
             else:
                 save_state(args.state, p['state'])
-            projects = args.projects or (PROJECTS if real else None)
-            if projects and target in p['homes']:
-                try:
-                    n_links = add_links(plan_links(projects, target, os.path.basename(p['homes'][target]), p['final'][target]))
-                    if n_links:
-                        print(t(f'▸ Remote Control: {n_links} conversation(s) no longer point to another account\'s cloud session',
-                                f'▸ Remote Control：{n_links} 個對話改掉了別帳號的雲端連結'), flush=True)
-                except FormatError as e:   # only this step stops: Remote Control then needs a second try, the switch itself is fine
-                    print(t(f'  ⚠️ Remote Control links left alone, unexpected format: {e}', f'  ⚠️ Remote Control 連結沒有動，格式跟預期不同：{e}'), flush=True)
             if known:
                 print(t(f'▸ Restoring the login of {n}: {email}…', f'▸ 換上 {n}: {email} 的登入…'), flush=True)
                 restore_login(app_dir, args.state, target)
@@ -1325,6 +1374,15 @@ def main(argv=None):
                         'so sign in to this account once (after that you can switch directly)',
                         f'▸ {n}: {email} 還沒有登入快照：先把 app 登出，重開後會停在登入畫面，請登入這個帳號一次（之後就能直接切）'), flush=True)
                 logout_app(app_dir)
+            projects = args.projects or (PROJECTS if real else None)
+            if projects:   # after the login swap: a switch that fails before this leaves the conversations as they were
+                try:
+                    n_links = add_links(plan_links(projects, p, target))
+                    if n_links:
+                        print(t(f'▸ Remote Control: {n_links} conversation(s) no longer point to another account\'s cloud session',
+                                f'▸ Remote Control：{n_links} 個對話改掉了別帳號的雲端連結'), flush=True)
+                except (FormatError, OSError) as e:   # only this step stops: Remote Control then needs a second try
+                    print(t(f'  ⚠️ Remote Control links left alone: {e}', f'  ⚠️ Remote Control 連結沒有動：{e}'), flush=True)
             link_cli(args.state, n)
             print(t('Switch complete. Type /cdswap-groups in any session in the app to apply the sidebar groups.',
                     '切換完成。到 app 任一 session 打 /cdswap-groups 套用側邊欄分組。'), flush=True)

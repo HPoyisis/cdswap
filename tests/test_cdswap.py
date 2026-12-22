@@ -6,6 +6,7 @@ Run: python tests/test_cdswap.py (stdlib only, Python 3.9+)
 import io
 import json
 import os
+import subprocess
 import sys
 import tempfile
 import time
@@ -247,9 +248,10 @@ def main():
     assert rc == 0 and login_state() == (uid(B), 'tc2-B', 'cookie-B', 'idb-B', 'en-US'), (out, login_state())
     assert run(root, state, 'switch', uid(B)[:8])[0] == 0, 'already the target account: do nothing'
     # ── Remote Control: the conversation files are shared, so after a switch their last link must not be another account's ──
-    proj = os.path.join(tmp, 'claude-home', 'projects')
+    proj, reg = os.path.join(tmp, 'claude-home', 'projects'), os.path.join(tmp, 'claude-home', 'sessions')
     os.makedirs(os.path.join(proj, '-p'))
-    os.makedirs(os.path.join(tmp, 'claude-home', 'sessions'))
+    os.makedirs(reg)
+    cas.PROJECTS = proj   # never the real conversations
 
     def link(cli, cid, acct=None, **kw):
         return json.dumps({'type': 'bridge-session', 'sessionId': cli, 'bridgeSessionId': cid, 'lastSequenceNum': 0, **kw,
@@ -258,51 +260,140 @@ def main():
     def talk(cli, *lines, end='\n'):
         p = os.path.join(proj, '-p', cli + '.jsonl')
         with open(p, 'w', encoding='utf-8', newline='') as f:
-            f.write('\n'.join(['{"type":"user","text":"\\n{\\"type\\":\\"bridge-session\\",x"}', *lines]) + end)
+            f.write('\n'.join(['{"type":"user","text":"話\\n{\\"type\\":\\"bridge-session\\",x"}', *lines]) + end)
         os.utime(p, (t0, t0))
         return p
 
-    sess = {x: {'cliSessionId': x, **kw} for x, kw in {
-        'own': {'bridgeSessionIds': ['session_old', 'session_a']}, 'first': {'bridgeSessionIds': ['session_a']}, 'none': {}, 'mine': {},
-        'empty': {}, 'nolink': {}, 'arch': {'isArchived': True}, 'term': {}, 'torn': {}}.items()}
-    talk('own', link('own', 'cse_a', A, lastSequenceNum=7), link('own', 'cse_b', B))
-    talk('first', link('first', 'cse_b', B))
+    def fake_plan(sess_a, sess_b=()):   # {conversation: its Remote Control IDs or other fields}
+        side = lambda s: {f'local_{c}': {'cliSessionId': c, **(v if isinstance(v, dict) else {'bridgeSessionIds': v})} for c, v in dict(s).items()}
+        return {'final': {uid(A): side(sess_a), uid(B): side(sess_b)}, 'homes': {uid(A): f'/x/{org(A)}', uid(B): f'/x/{org(B)}'}}
+
+    P = fake_plan({'own': ['session_old', 'session_a'], 'cleared': ['session_a0'], 'round': ['session_r'], 'fork': ['session_f'], 'none': [], 'mine': [],
+                   'label': ['session_l', 'session_new'], 'newer': ['session_n1'], 'first': [], 'wrong': [], 'empty': [], 'nolink': [], 'arch': {'isArchived': True}, 'term': [], 'torn': [], 'cut': [], 'gone': []}, {'wrong': ['session_w']})
+    talk('own', link('own', 'cse_old', A), link('own', 'cse_a', A, lastSequenceNum=7), link('own', 'cse_b', B))
+    talk('cleared', link('cleared', 'cse_b', B))   # after /clear the app still lists the old conversation's ID: it isn't in this file
+    talk('round', link('round', 'cse_r', A), link('round', ''))   # to B, which has none, and back again
+    talk('fork', link('parent', 'cse_f', A), link('fork', 'cse_b', B))
     talk('none', link('none', 'cse_b', B))
-    talk('mine', link('mine', 'cse_b', B), link('mine', 'cse_a', A))
+    talk('mine', link('mine', 'cse_b', B), link('mine', 'cse_a9', A))
+    talk('wrong', link('wrong', 'cse_w', A))   # B's cloud session under A's name
+    talk('label', link('label', 'cse_l', B))   # A's cloud session under B's name
+    talk('newer', link('newer', 'cse_n1', A), link('newer', 'cse_n2', A))   # the newest one was made in a terminal: the app doesn't list it
+    with open(os.path.join(proj, '-p', 'first.jsonl'), 'w', encoding='utf-8', newline='') as f:
+        f.write(link('first', 'cse_b', B) + '\n')
+    open(os.path.join(proj, '.DS_Store'), 'w').close()
     talk('empty', link('empty', 'cse_b', B), link('empty', ''))
     talk('nolink')
     talk('arch', link('arch', 'cse_b', B))
     talk('term', link('term', 'cse_b', B))
     talk('torn', link('torn', 'cse_b', B), end='')
+    talk('cut', link('cut', 'cse_b', B), link('cut', 'cse_b', B)[:50])   # a line cut off by a crash, then more conversation
     talk('other', link('other', 'cse_b', B))   # not in the sidebar
-    for n, d in {'1': {'sessionId': 'term', 'entrypoint': 'cli'}, '2': {'sessionId': 'none', 'entrypoint': 'claude-desktop'}}.items():
-        with open(os.path.join(tmp, 'claude-home', 'sessions', n + '.json'), 'w', encoding='utf-8') as f:
+    if not cas.WIN:   # making links needs extra rights on Windows
+        os.symlink(os.path.join(tmp, 'no-drive', 'gone.jsonl'), os.path.join(proj, '-p', 'gone.jsonl'))
+    dead = subprocess.Popen([sys.executable, '-c', ''])
+    dead.wait()
+    for n, d in {'1': {'sessionId': 'term', 'entrypoint': 'cli', 'pid': os.getpid()}, '2': {'sessionId': 'none', 'entrypoint': 'claude-desktop', 'pid': dead.pid},
+                 '3': []}.items():
+        with open(os.path.join(reg, n + '.json'), 'w', encoding='utf-8') as f:
             json.dump(d, f)
-    before = snap(proj)
-    assert cas.add_links(cas.plan_links(proj, uid(A), org(A), sess)) == 4
-    after = snap(proj)
-    added = {os.path.basename(k)[:-6]: after[k][len(v):].decode() for k, v in before.items() if after[k] != v}
+
+    def files():
+        return {n[:-6]: open(os.path.join(proj, '-p', n), 'rb').read() for n in os.listdir(os.path.join(proj, '-p')) if n != 'gone.jsonl'}
+
+    before = files()
+    assert cas.plan_links(proj + os.sep, P, uid(A)) == cas.plan_links(proj, P, uid(A)), 'a trailing slash changes nothing'
+    done = cas.add_links(cas.plan_links(proj, P, uid(A)))
+    after = files()
     assert all(after[k].startswith(v) for k, v in before.items()), 'append only: what was there stays'
-    assert added == {'own': link('own', 'cse_a', A, lastSequenceNum=7) + '\n', 'none': link('none', '') + '\n', 'torn': '\n' + link('torn', '') + '\n',
-                     'first': link('first', 'cse_a', A, noHistoryBackfill=True) + '\n'}, added
+    added = {k: after[k][len(v):].decode() for k, v in before.items() if after[k] != v}
+    assert added == {'own': link('own', 'cse_a', A, lastSequenceNum=7) + '\n', 'round': link('round', 'cse_r', A) + '\n', 'torn': '\n' + link('torn', '') + '\n',
+                     'label': link('label', 'cse_l', A) + '\n', **{k: link(k, '') + '\n' for k in ('cleared', 'fork', 'none', 'wrong', 'cut', 'first')}}, added
+    assert done == len(added)
     assert os.stat(os.path.join(proj, '-p', 'own.jsonl')).st_mtime == t0, 'the time stays, so claude --resume keeps its order'
-    assert cas.plan_links(proj, uid(A), org(A), sess) == [], 'nothing left to change'
-    talk('mine', link('mine', 'cse_b', B), '{"type":"bridge-session","sessionId":"mine"}')
+    assert cas.plan_links(proj, P, uid(A)) == [], 'nothing left to change'
+    assert cas.open_conversations.__defaults__[0] >= 10, 'long enough for the app to end its processes'
+    if not cas.WIN:
+        with open(os.path.join(reg, '2.json'), 'w', encoding='utf-8') as f:   # an app process that hasn't ended yet
+            json.dump({'sessionId': 'none', 'entrypoint': 'claude-desktop', 'pid': os.getpid()}, f)
+        t1 = time.time()
+        assert cas.open_conversations(proj, wait=1) == {'term', 'none'} and time.time() - t1 >= 1, 'waits for it, then leaves its conversation alone'
+        os.remove(os.path.join(reg, '2.json'))
+    far = talk('none', link('none', 'cse_b', B), '{"x":"' + 'y' * 3000 + '"}')
+    saved_tail, cas.LINK_TAIL = cas.LINK_TAIL, 2000
+    assert saved_tail >= 4 << 20 and cas.plan_links(proj, P, uid(A)) == [], 'only the end of the file is read'
+    cas.LINK_TAIL = 4000
+    assert [x for x, _ in cas.plan_links(proj, P, uid(A))] == [far]
+    cas.LINK_TAIL = saved_tail
+    buf, full = io.StringIO(), open(far, 'rb').read()
+    with redirect_stdout(buf):
+        assert cas.add_links([(os.path.join(proj, 'missing.jsonl'), b'x'), (far, b'x')]) == 1 and 'not updated' in buf.getvalue(), 'a file that is gone is only reported'
+    with open(far, 'wb') as f:
+        f.write(full)
+
+    class Full(io.FileIO):   # a disk with room for 20 more bytes
+        def write(self, b):
+            return super().write(b[:20])
+    cas.open = lambda p, m='r', **kw: Full(p, 'ab') if m == 'ab' else open(p, m, **kw)
     try:
-        cas.plan_links(proj, uid(A), org(A), sess)
-        raise SystemExit('an unknown link format must stop the step')
-    except cas.FormatError:
-        pass
-    before = snap(proj)
+        with redirect_stdout(buf):
+            assert cas.add_links([(far, link('none', '').encode())]) == 0
+    finally:
+        del cas.open
+    assert open(far, 'rb').read() == full, 'a full disk leaves no half line'
+    with open(far, 'ab') as f:
+        f.write(b'{"type":"brid')
+    cas.undo_partial(far, len(full), b'{"type":"bridge-session"}\n')
+    assert open(far, 'rb').read() == full, 'a line that was only partly written is removed'
+    with open(far, 'ab') as f:
+        f.write(b'{"type":"user"}\n')
+    cas.undo_partial(far, len(full), b'{"type":"bridge-session"}\n')
+    assert open(far, 'rb').read() == full + b'{"type":"user"}\n', "another program's line stays"
+    for odd in ('', ',"bridgeSessionId":null'):
+        talk('mine', '{"type":"bridge-session","sessionId":"mine"' + odd + '}')
+        try:
+            cas.plan_links(proj, P, uid(A))
+            raise SystemExit('an unknown link format must stop the step')
+        except cas.FormatError:
+            pass
+    talk('mine')
+    # through the switch command: each account gets its own link, with its own org
+    cli1, one_a, one_b = get(root, A, J['11111111'])['cliSessionId'], get(root, A, J['11111111']), get(root, B, J['11111111'])
+    put(root, A, J['11111111'], {**one_a, 'bridgeSessionIds': ['session_1a']})
+    put(root, B, J['11111111'], {**one_b, 'bridgeSessionIds': ['session_1b']})
+    p1 = talk(cli1, link(cli1, 'cse_1a', A), link(cli1, 'cse_1b', B))
+    before = files()
     assert run(root, state, 'switch', uid(A)[:8])[0] == 0 and run(root, state, 'switch', uid(B)[:8])[0] == 0
-    assert snap(proj) == before, 'with a copied --root, no conversation file is touched unless --projects is given'
-    cli1 = get(root, A, J['11111111'])['cliSessionId']
-    p1 = talk(cli1, link(cli1, 'cse_b', B))
+    assert files() == before, 'with a copied --root, no conversation file is touched unless --projects is given'
     rc, out = run(root, state, 'switch', uid(A)[:8], '--projects', proj)
-    assert rc == 0 and '1 conversation(s) no longer point' in out and open(p1, encoding='utf-8').read().endswith(link(cli1, '') + '\n'), out
+    assert rc == 0 and '1 conversation(s) no longer point' in out and open(p1, encoding='utf-8').read().endswith('\n' + link(cli1, 'cse_1a', A) + '\n'), out
+    # the default folder is used with the real --root
+    saved_root, saved_running, claudecode = cas.DEFAULT_ROOT, cas.app_running, os.environ.pop('CLAUDECODE', None)
+    cas.DEFAULT_ROOT, cas.app_running = root, lambda: False
+    try:
+        for x, own in ((B, 'cse_1b'), (A, 'cse_1a')):
+            rc, out = run(root, state, 'switch', uid(x)[:8])
+            assert rc == 0 and '1 conversation(s) no longer point' in out and open(p1, encoding='utf-8').read().endswith('\n' + link(cli1, own, x) + '\n'), out
+    finally:
+        cas.DEFAULT_ROOT, cas.app_running = saved_root, saved_running
+        if claudecode is not None:
+            os.environ['CLAUDECODE'] = claudecode
+    before, real_restore = files(), cas.restore_login
+    cas.restore_login = lambda *a: (_ for _ in ()).throw(RuntimeError('login broken'))
+    try:
+        assert run(root, state, 'switch', uid(B)[:8], '--projects', proj)[0] == 3 and files() == before, 'a failed switch leaves the conversations alone'
+    finally:
+        cas.restore_login = real_restore
     talk(cli1, '{"type":"bridge-session","x":1}')
     rc, out = run(root, state, 'switch', uid(B)[:8], '--projects', proj)
     assert rc == 0 and 'links left alone' in out and login_state()[:2] == (uid(B), 'tc2-B'), out
+    login_as(B, 'B')
+    put(root, B, J['11111111'], {**get(root, B, J['11111111']), 'bridgeSessionIds': [{'id': 'session_1b'}]})
+    rc, out = run(root, state, 'switch', uid(A)[:8], '--projects', proj)
+    assert rc == 0 and 'links left alone' in out and 'Switch complete' in out, 'an unknown ID list stops only this step too'
+    assert run(root, state, 'switch', uid(B)[:8])[0] == 0
+    put(root, A, J['11111111'], {k: v for k, v in get(root, A, J['11111111']).items() if k != 'bridgeSessionIds'})
+    put(root, B, J['11111111'], {k: v for k, v in get(root, B, J['11111111']).items() if k != 'bridgeSessionIds'})
 
     # ── adding a 4th account E: add --new signs out locally (not via the app's Sign out); E is recognised with no sessions yet and gets filled by sync ──
     rc, out = run(root, state, 'add', '--new')
