@@ -508,8 +508,20 @@ def plan(root, state, relink=False):
     owner = {k: min(v) for k, v in seen.items() if len(v) == 1}
     # Sessions that were started from the phone with the same name and folder, in whatever account: they all use the oldest one.
     # Every account keeps its own marker, so the oldest session can get the messages of one cloud session per account.
-    joined, eldest, same, busy = dict(state.get('joined') or {}), {}, {}, []   # joined: {cloud session: who gets its messages, and who did before}
+    joined, eldest, same, rest = dict(state.get('joined') or {}), {}, {}, {}   # joined: {cloud session: who gets its messages, and who did before}
     gone = {x: j for x, j in joined.items() if j['to'] not in live}   # the shared session was deleted: each phone goes back to the one it had
+    past, apart = state.get('sessions') or {}, set()   # apart: {cloud session whose session got another name}
+
+    def title(sid, then=False):
+        return str((past.get(sid, {}) if then else merge(sid, copies_of(sid))[1]).get('title') or '').strip()
+    for x, j in joined.items():   # one of them got another name since the last sync, so they are not the same: its phone goes back to it
+        if j['to'] in live and j['from'] in live:
+            joined[x] = {'name': title(j['from']), **j}
+            if title(j['from']) not in (joined[x]['name'], title(j['to'])):
+                gone[x] = j
+                apart.add(x)
+            else:
+                joined[x]['name'] = title(j['from'])
     lost = {(owner.get(x[:6]), j['from']): j['marker'] for x, j in gone.items() if not holds.get(owner.get(x[:6]), {}).get(x)}
     for sid in sorted(live, key=lambda s: (born(s), s)):
         marks = {a: m for a in accts for m in [remote(a, sid).get(SPAWN) or lost.get((a, sid))] if spawn_id(m)}
@@ -523,43 +535,54 @@ def plan(root, state, relink=False):
         for a, m in marks.items() if to != sid else ():
             x = spawn_id(m)
             has = spawn_id(remote(a, to).get(SPAWN) or lost.get((a, to))) or same.get((a, to), {}).get('x', '')
+            if not has and owner.get(spawn_id(old_spawns.get(to))[:6]) == a:   # its own one, which it doesn't have back yet
+                has = spawn_id(old_spawns[to])
             if has in ('', x) and owner.get(x[:6]) == a:
                 same[a, to] = {'x': x, 'from': sid, 'marker': {k: v for k, v in m.items() if k != 'detachedAt'}}
             else:
-                busy.append(to)
+                rest[x] = to
         x, its = spawn_id(old_spawns.get(sid)), {spawn_id(remote(a, to).get(SPAWN)) for a in accts} | {spawn_id(old_spawns.get(to))}
         if to != sid and x and x not in joined and x in its:   # an interrupted run: the marker moved, but the state wasn't written
             joined[x] = {'to': to, 'from': sid, 'marker': old_spawns[sid]}
-    joined.update({s['x']: {'to': to, 'from': s['from'], 'marker': s['marker']} for (_, to), s in same.items()})
+    joined.update({s['x']: {'to': to, 'from': s['from'], 'marker': s['marker'], 'name': title(s['from'])} for (_, to), s in same.items()})
     home = {x: j['marker'] for x, j in gone.items()}
     # Which session was a cloud session started in? If several had its marker (the clearing hit a second session too), the oldest one.
     origin, origins, oldest = {}, {}, sorted((old_links.keys() | old_spawns.keys()) & live, key=lambda s: (born(s), s))
-    for sid, xs in [(j['to' if j['to'] in live else 'from'], [x]) for x, j in sorted(joined.items())] + [(s, [spawn_id(old_spawns.get(s))]) for s in oldest] + [(s, map(bare, old_links.get(s, []))) for s in oldest]:
+    twice = [(min(both, key=lambda s: (born(s), s)), [x]) for a in accts for x, some in holds[a].items() for both in [live & set(some)] if len(both) > 1]   # an interrupted run
+    for sid, xs in [(j['from' if x in apart or j['to'] not in live else 'to'], [x]) for x, j in sorted(joined.items())] + [(s, [spawn_id(old_spawns.get(s))]) for s in oldest] + [(s, map(bare, old_links.get(s, []))) for s in oldest] + twice:
         for x in xs:
             if x and x not in origin:
                 origin[x] = sid
                 origins.setdefault(sid, []).append(x)
-    give, drop, split = {a: {} for a in accts}, {a: {} for a in accts}, []   # {account: {session: marker to get back / cloud session to let go}}
+    give, drop, split, held_off, replaced = {a: {} for a in accts}, {a: {} for a in accts}, [], [], []   # {account: {session: marker to get back / cloud session to let go}}
     for a in accts:
         for sid, xs in sorted(origins.items()):
-            d, mine = remote(a, sid), spawn_id(old_spawns.get(sid))
+            d, mine, joins = remote(a, sid), spawn_id(old_spawns.get(sid)), same.get((a, sid), {}).get('x')
             if SPAWN in d:   # nothing to give back, but an interrupted --relink leaves the second session its marker too
                 xs = [x for x in xs if x == spawn_id(d[SPAWN]) and len(holds[a][x]) > 1]
             else:
-                xs = sorted((x for x in xs if owner.get(x[:6]) == a and (x == mine or x in home or x in holds[a])), key=lambda x: (x != mine, x))
+                xs = sorted((x for x in xs if owner.get(x[:6]) == a and (x == mine or x in home or x in holds[a])), key=lambda x: (x != mine, x != joins, x))
             if not xs:
                 continue
             x = xs[0]
             others = [o for o in holds[a].get(x, []) if o != sid]
             if any(o not in live or link_ids(remote(a, o)) is None for o in [sid, *others]):
                 continue   # in use after it was deleted elsewhere, or a format we don't know: leave everything as it is
-            if others and x in home and (a, sid) not in same:   # the shared session is gone and the app opened a new one for the phone: go on in that one
+            if others and x in home and x not in apart and x != joins:   # the shared session is gone and the app opened a new one for the phone: go on in that one
                 continue
             # Taken over by a second session, or a newer Remote Control link was made here: only the user can say which to keep
             newer = SPAWN not in d and any(bare(i) not in map(bare, old_links.get(sid, [])) for i in link_ids(d))
-            if (others or newer) and not relink and (a, sid) not in same:
+            if (others or newer) and not relink and x not in apart and x != joins:
                 split.append(sid)
                 continue
+            if newer and x == joins:
+                # Which of the two links is the later one? The phone's, if they got the same name after the last sync. Else only the user knows
+                twins = title(sid, True) and title(sid, True) == title(same[a, sid]['from'], True)
+                if not relink and x not in gone and (twins or not past):
+                    held_off.append(sid)
+                    joined.pop(x)
+                    continue
+                replaced.append(sid)
             # The app marks a copy that another account opened as detached, never takes that back, and then delivers nothing to it
             give[a][sid] = {k: v for k, v in (d.get(SPAWN) or (old_spawns[sid] if x == mine else home.get(x) or remote(a, others[0])[SPAWN])).items()
                             if k != 'detachedAt'}
@@ -637,7 +660,8 @@ def plan(root, state, relink=False):
     new_state['sessions'], new_state['old_links'], new_state['old_spawns'] = sess_state, old_links, old_spawns
     new_state['owners'] = {**known, **owner}   # only what is certain: two accounts with one start may be a passing mix-up
     done = {(a, to) for (a, to), s in same.items() if spawn_id(give[a].get(to)) == s['x']}
-    new_state['joined'] = {x: j for x, j in joined.items() if j['to'] in live or j['to'] in left}
+    new_state['joined'] = {x: j for x, j in joined.items() if (j['to'] in live or j['to'] in left or j['from'] in split)   # split: --relink has to know the way home
+                           and not (x in gone and holds.get(owner.get(x[:6]), {}).get(x) == [j['from']])}
     phones = {x: list(c) for x, c in (state.get('phones') or {}).items()}   # {cloud session: every conversation that got its messages}, for plan_links()
     for a, A in accts.items():
         for d in [*(remote(a, sid) for sid in A['sessions']), *final[a].values()]:
@@ -650,13 +674,24 @@ def plan(root, state, relink=False):
         return ', '.join(f'"{(next(final[a][sid].get("title") for a in accts if sid in final[a]) or sid)[:40]}"' for sid in dict.fromkeys(some))
     if done:
         notes.append(t(f'Remote Control: {len(done)} more phone session(s) now use the oldest session of the same name: {names(to for a, to in sorted(done))}. '
-                       'The sessions they had opened stay in the list, but get no more messages from the phone',
+                       'The sessions they had opened stay in the list, but get no more messages from the phone. '
+                       'If two only happen to have the same name, rename the newer one and sync again: its phone goes back to it',
                        f'Remote Control：另外 {len(done)} 個手機 session 改用同名裡最早的那個：{names(to for a, to in sorted(done))}。'
-                       '它們原本開出來的 session 會留在清單上，但不會再收到手機的訊息'))
-    rest = busy + [k[1] for k in same if k not in done]
-    if done and rest:   # say it once, not at every sync
-        notes.append(t(f'Remote Control: not every phone session named {names(rest)} could be joined. The usual reason: that account already has one that uses it; go on in that one on the phone',
-                       f'Remote Control：{names(rest)} 有同名的手機 session 沒有併進來。通常是因為那個帳號已經有一個在用它了，手機上請用原本那個'))
+                       '它們原本開出來的 session 會留在清單上，但不會再收到手機的訊息。'
+                       '如果只是剛好同名，把比較晚開的那個改名、再同步一次，它的手機就會回到它那裡'))
+    if replaced:
+        notes.append(t(f'Remote Control: the link that was turned on before in {names(replaced)} is replaced by the one from the phone; on the phone, use the session you started there',
+                       f'Remote Control：{names(replaced)} 之前開的 Remote Control 連結，換成手機開的那一個；手機上請用從手機開的那個'))
+    if held_off:
+        notes.append(t(f'Remote Control: {names(held_off)} was also started from the phone, but already has a Remote Control link in that account, so nothing was changed. '
+                       'To let the phone session use it instead, run: cdswap sync --relink',
+                       f'Remote Control：{names(held_off)} 也有從手機開的同名 session，但它在那個帳號已經有 Remote Control 連結，所以先不動。'
+                       '要讓手機開的那個改用它，請跑：cdswap sync --relink'))
+    rest.update({s['x']: k[1] for k, s in same.items() if k not in done and k[1] not in held_off})
+    new_state['unjoined'] = sorted(rest)
+    if rest.keys() - set(state.get('unjoined') or []):   # say it once, not at every sync
+        notes.append(t(f'Remote Control: not every phone session named {names(rest.values())} could be joined. The usual reason: that account already has one that uses it; go on in that one on the phone',
+                       f'Remote Control：{names(rest.values())} 有同名的手機 session 沒有併進來。通常是因為那個帳號已經有一個在用它了，手機上請用原本那個'))
     respawned = {sid for a, g in give.items() for sid in g if (a, sid) not in done}
     if respawned:
         notes.append(t(f'Remote Control: {len(respawned)} session(s) started from the phone or claude.ai get their messages again',
@@ -739,8 +774,9 @@ def plan(root, state, relink=False):
     # ── sidebar groups: only record a template, write no files (see capture_groups) ──
     groups_note = capture_groups(root, homes, state, new_state)
 
-    return {'homes': homes, 'skipped': skipped, 'warns': warns, 'accts': accts, 'final': final, 'owner': owner, 'relink': len(set(split)), 'moved': bool(done) or any(spawn_id(m) in home for g in give.values() for m in g.values()), 'writes': writes,
-            'removes': removes, 'conflicts': conflicts, 'count': count, 'sched_report': sched_report,
+    return {'homes': homes, 'skipped': skipped, 'warns': warns, 'accts': accts, 'final': final, 'owner': owner, 'relink': len(set(split + held_off)), 'joins': names(to for a, to in sorted(done)),
+            'moved': bool(done) or bool(state.get('moved')) or any(spawn_id(m) in home for g in give.values() for m in g.values()),
+            'writes': writes, 'removes': removes, 'conflicts': conflicts, 'count': count, 'sched_report': sched_report,
             'groups_note': groups_note, 'notes': notes, 'state': new_state}
 
 
@@ -1420,7 +1456,7 @@ def restore_plan(root, state_dir, bid):
         with open(src, 'rb') as f:
             writes.append((os.path.join(base, rel), f.read(), st.st_mode & 0o777, st.st_mtime_ns))
     removes = [os.path.join(base, rel) for rel in man['created'] if os.path.exists(os.path.join(base, rel))]
-    return bid, writes, removes, man['state'] or {}, len(bs) - 1 - bs.index(bid)
+    return bid, writes, removes, {**(man['state'] or {}), 'moved': True}, len(bs) - 1 - bs.index(bid)
 
 
 def win_app_procs():
@@ -1838,13 +1874,27 @@ def main(argv=None):
             print(b)
         return 0
 
-    writing = args.command in ('restore', 'switch', 'add') or not args.dry_run
+    if args.dry_run and args.command != 'sync':
+        print(t('--dry-run works with sync only; nothing was changed.', '--dry-run 只能搭配 sync；沒有做任何變更。'), file=sys.stderr)
+        return 2
+    writing = not args.dry_run
     if writing and real and os.environ.get('CLAUDECODE'):
         print(t("Run this directly in a terminal, don't ask Claude to run it: quitting the app would interrupt this command too."
                 ' (--dry-run previews are fine)',
                 '請在終端機直接執行，不要叫 Claude 代跑：關閉 app 會把這個指令一起中斷。'
                 '（--dry-run 預覽不受限）'), file=sys.stderr)
         return 3
+
+    def update_links(p, acct):   # only this step stops at an error: Remote Control then needs a second try
+        projects = args.projects or (PROJECTS if real else None)
+        try:
+            n_links = add_links(plan_links(projects, p, acct)) if projects else 0
+            if n_links:
+                print(t(f'▸ Remote Control: updated the cloud link of {n_links} conversation(s) for this account',
+                        f'▸ Remote Control：{n_links} 個對話的雲端連結換成這個帳號的'), flush=True)
+        except (FormatError, OSError) as e:
+            print(t(f'  ⚠️ Remote Control links left alone: {e}', f'  ⚠️ Remote Control 連結沒有動：{e}'), flush=True)
+
     closed, had = False, backups(args.state)
     try:
         close_app = writing and real and app_running()
@@ -1970,27 +2020,16 @@ def main(argv=None):
             closed = was and (done or has_tokens(app_dir))
             if not done:
                 return 3
-            projects = args.projects or (PROJECTS if real else None)
-            if projects:   # after the login swap: a switch that fails before this leaves the conversations as they were
-                try:
-                    n_links = add_links(plan_links(projects, p, target))
-                    if n_links:
-                        print(t(f'▸ Remote Control: updated the cloud link of {n_links} conversation(s) for this account',
-                                f'▸ Remote Control：{n_links} 個對話的雲端連結換成這個帳號的'), flush=True)
-                except (FormatError, OSError) as e:   # only this step stops: Remote Control then needs a second try
-                    print(t(f'  ⚠️ Remote Control links left alone: {e}', f'  ⚠️ Remote Control 連結沒有動：{e}'), flush=True)
+            update_links(p, target)   # after the login swap: a switch that fails before this leaves the conversations as they were
             link_cli(args.state, n)
             print(t('Switch complete. Type /cdswap-groups in any session in the app to apply the sidebar groups.',
                     '切換完成。到 app 任一 session 打 /cdswap-groups 套用側邊欄分組。'), flush=True)
             return 0
 
         def phone_links(p):   # the phone's messages may go to another conversation now
-            projects, cur = args.projects or (PROJECTS if real else None), current_account(root)
-            if (args.relink or p['moved']) and projects and cur in p['homes']:
-                try:
-                    add_links(plan_links(projects, p, cur))
-                except (FormatError, OSError) as e:
-                    print(t(f'  ⚠️ Remote Control links left alone: {e}', f'  ⚠️ Remote Control 連結沒有動：{e}'), flush=True)
+            cur = current_account(root)
+            if (args.relink or p['moved']) and cur in p['homes']:
+                update_links(p, cur)
 
         p = plan_now(root, args.state, args.relink)
         report(p)

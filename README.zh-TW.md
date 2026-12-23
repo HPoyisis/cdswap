@@ -154,7 +154,7 @@ cdswap 會記住「上次同步後的樣子」（`~/.local/state/cdswap/state.js
 | session 對話進度 | 所有帳號取聯集；以「最後活動時間」最新的那份為準，避免舊副本蓋掉新進度 |
 | 封存、釘選、標題 | 取上次同步後改過的那份（多份都改過就取最晚改的）；再依 `isArchived` 重建每個帳號的封存清單。釘選（`isStarred`）只採信跑過一次 `/cdswap-groups` 的帳號 |
 | connector 設定 | `remoteMcpServersConfig`、`enabledMcpTools` 是各帳號自己的，覆寫時保留目標帳號原本的值 |
-| Remote Control | 連到 Remote Control 雲端 session 的資料（`bridgeSessionIds` 和相關欄位）屬於開啟它的帳號：各帳號保留自己的，新複製到別的帳號時不帶過去。0.1.4 以前的版本把它們複製到每個帳號，切換後 app 會報「Previous session is unavailable」；升到 0.1.5 後的第一次同步會在所有帳號一次清掉，需要的 session 再打 `/remote-control` 重開。清掉之後，app 會把舊的雲端副本另外列成一筆筆 session；後續版本會把它們接回原本的 session，側邊欄就不再列出（本機和雲端都不刪任何東西）。由手機或 claude.ai 開啟的 session 也會因為那次清除而斷開，手機再傳訊息時 app 會另開一個同名的空 session；0.1.7 起同步會自動接回（最近 10 份備份裡還要有清除前的那份）；已經多出一個的，同步時會提示，跑 `cdswap sync --relink` 就讓訊息回到原本的 session（兩個 session 都保留）。每個帳號要先重新用過一次 Remote Control，下一次同步才會接回它的舊連結；太舊、認不出屬於哪個帳號的連結維持原狀。對話檔（`~/.claude/projects`）也會記下最後一個雲端 session，而且所有帳號共用：`cdswap switch` 會在還指向別帳號的未封存對話檔尾加一行，讓 Remote Control 接回新帳號自己的雲端 session，沒有的話就開新的。在另一個帳號從手機開的 session 是全新的，就算同名也一樣。從手機（或 claude.ai）開的 session，只要名稱和資料夾相同就當成同一個：同步或切換帳號時，會讓每個帳號的手機都改用最早的那個，並列出名稱。所以要讓所有帳號共用一個，在每個帳號的手機各開一次，再同步或切換就好。只是剛好同名的，同步前先改掉其中一個的名稱；已經併了就跑 `cdswap restore`，改名後再同步。其他幾個會留在清單上變成一般 session，裡面聊過的內容不會搬過去 |
+| Remote Control | 連到 Remote Control 雲端 session 的資料（`bridgeSessionIds` 和相關欄位）屬於開啟它的帳號：各帳號保留自己的，新複製到別的帳號時不帶過去。0.1.4 以前的版本把它們複製到每個帳號，切換後 app 會報「Previous session is unavailable」；升到 0.1.5 後的第一次同步會在所有帳號一次清掉，需要的 session 再打 `/remote-control` 重開。清掉之後，app 會把舊的雲端副本另外列成一筆筆 session；後續版本會把它們接回原本的 session，側邊欄就不再列出（本機和雲端都不刪任何東西）。由手機或 claude.ai 開啟的 session 也會因為那次清除而斷開，手機再傳訊息時 app 會另開一個同名的空 session；0.1.7 起同步會自動接回（最近 10 份備份裡還要有清除前的那份）；已經多出一個、名稱又不同的，同步時會提示，跑 `cdswap sync --relink` 就讓訊息回到原本的 session（兩個 session 都保留）。每個帳號要先重新用過一次 Remote Control，下一次同步才會接回它的舊連結；太舊、認不出屬於哪個帳號的連結維持原狀。對話檔（`~/.claude/projects`）也會記下最後一個雲端 session，而且所有帳號共用：`cdswap switch` 會在還指向別帳號的未封存對話檔尾加一行，讓 Remote Control 接回新帳號自己的雲端 session，沒有的話就開新的。在另一個帳號從手機開的 session 是全新的，就算同名也一樣。從手機（或 claude.ai）開的 session，只要名稱和資料夾相同就當成同一個：同步或切換帳號時，會讓每個帳號的手機都改用最早的那個，並列出名稱。所以要讓所有帳號共用一個，在每個帳號的手機各開一次，再同步或切換就好。其他幾個會留在清單上變成一般 session，裡面聊過的內容不會搬過去。`cdswap sync --dry-run` 會先列出名稱。只是剛好同名的，把比較晚開的那個改名就好，併之前或併之後都可以：下一次同步，它的手機就會回到它那裡。有兩種情況不會動，同步時會提示：同一個帳號從手機開了第二個同名的；以及那個 session 在該帳號已經有 Remote Control 連結，而 cdswap 分不出哪個比較新（要併就跑 `cdswap sync --relink`） |
 | 刪除 | 任一帳號刪掉的 session，其他帳號也一起刪並補上刪除標記；但刪除之後又有新對話的，**不動它、列出來讓你決定** |
 | 本機 routine | 逐筆、逐欄位合併；`lastRunAt` 取最晚，避免切換帳號後重複補跑；某帳號刪掉的 routine 各帳號一起刪，但**整張表被清空視為 app 重設**，用上次同步的版本補回 |
 
@@ -163,7 +163,7 @@ cdswap 會記住「上次同步後的樣子」（`~/.local/state/cdswap/state.js
 ## 安全設計
 
 - 只在 app 關閉後才寫檔，關閉後會重新掃描一次再套用。
-- 寫入前先把會被覆蓋或刪除的原檔備份到 `~/.local/state/cdswap/backups/<編號>/`（權限 `0700`），備份完整落地後才動 app 的檔；只保留最近 10 份。對話檔不會被覆寫：切換時可能在檔尾加一行 Remote Control 紀錄，`restore` 不會移除這一行。
+- 寫入前先把會被覆蓋或刪除的原檔備份到 `~/.local/state/cdswap/backups/<編號>/`（權限 `0700`），備份完整落地後才動 app 的檔；只保留最近 10 份。對話檔不會被覆寫：切換帳號，或同步時手機改用另一個 session，可能會在檔尾加一行 Remote Control 紀錄。`restore` 不會移除這一行；下一次同步或切換會補上正確的。
 - 每個檔都用暫存檔＋fsync＋改名的方式寫入；中斷留下的暫存檔下次會自動清掉。
 - 檔案格式跟預期不符（例如 app 改版）時，一律停手、不寫任何檔（結束代碼 2）；判斷不了 app 有沒有在執行時也停手（結束代碼 3）。
 - 每個帳號的主 org 第一次判定後就記住。同一個組織的多個帳號（例如同一個 Team 的成員）也支援；對應 cswap 編號時以帳號為準，不看組織。
