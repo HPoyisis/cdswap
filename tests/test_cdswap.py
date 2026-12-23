@@ -1207,15 +1207,15 @@ def main():
     put(r, A, J['33333333'], {**get(r, A, J['33333333']), 'bridgeSessionIds': ['session_01AAAAn']})
     assert run(r, sd)[0] == 0 and of(A, '11111111') == phone1, 'also when the backups are gone by then'
 
-    # the app opened a second session for 1's messages, and Remote Control was turned on by hand in 2
+    # the app opened a second session for 1's messages and it has another name now, and Remote Control was turned on by hand in 2
     r, sd, of = phone('phone-second', '0.1.6', known=False)
     twin = {'bridgeSessionIds': ['cse_01AAAAp1'], 'remoteControlSpawn': spawn('cse_01AAAAp1'), 'pinCopyId': 'cse_01AAAAp1'}
-    session(r, A, '55555555', t0 + 9, title='phone 1', lastActivityAt=900, completedTurns=1, **twin)
+    session(r, A, '55555555', t0 + 9, title='second', lastActivityAt=900, completedTurns=1, **twin)
     put(r, A, J['22222222'], {**get(r, A, J['22222222']), 'bridgeSessionIds': ['session_01AAAAy'], 'remoteControlUserEnabled': True, 'cloudSpawnedTasks': ['t']})
     rc, out = run(r, sd)
     assert rc == 0 and '"phone 1", "phone 2"' in out and 'cdswap sync --relink' in out, out
     assert of(A, '55555555') == twin and not of(A, '11111111') and 'remoteControlSpawn' not in of(A, '22222222'), 'only the user can say which one to keep'
-    assert not of(B, '55555555') and get(r, B, J['55555555'])['title'] == 'phone 1'
+    assert not of(B, '55555555') and get(r, B, J['55555555'])['title'] == 'second'
     assert not cas.plan_now(r, sd)['writes'], 'a switch and the UI never take the messages away from the second session'
     before = snap(r)
     assert run(r, sd, 'sync', '--relink', '--dry-run')[0] == 0 and snap(r) == before
@@ -1224,7 +1224,7 @@ def main():
     assert of(A, '11111111') == phone1 and bound_to(r, A, 'cse_01AAAAp1') == [S['11111111']], 'exactly one session gets the messages: the original'
     assert of(A, '22222222') == {'bridgeSessionIds': ['session_01AAAAy', 'cse_01AAAAp2'], 'remoteControlSpawn': spawn('cse_01AAAAp2'), 'cloudSpawnedTasks': ['t']}, of(A, '22222222')
     d = get(r, A, J['55555555'])
-    assert d['completedTurns'] == 1 and d['title'] == 'phone 1' and of(A, '55555555') == {'bridgeSessionIds': []}, 'the second one stays, as an ordinary session'
+    assert d['completedTurns'] == 1 and d['title'] == 'second' and of(A, '55555555') == {'bridgeSessionIds': []}, 'the second one stays, as an ordinary session'
     assert not cas.plan_now(r, sd)['writes'] and not cas.plan_now(r, sd, True)['writes'] and not cas.plan_now(r, sd)['notes']
     assert run(r, sd, 'restore')[0] == 0 and snap(r) == before
 
@@ -1242,7 +1242,7 @@ def main():
 
     # nothing but the second session shows whose the phone's conversation is
     r, sd, of = phone('phone-only', '0.1.6', known=False)
-    session(r, A, '55555555', t0 + 9, title='phone 1', lastActivityAt=900, **twin)
+    session(r, A, '55555555', t0 + 9, title='second', lastActivityAt=900, **twin)
     assert run(r, sd)[0] == 0 and not of(A, '11111111') and of(A, '22222222')['remoteControlSpawn'] == spawn('cse_01AAAAp2')
     assert run(r, sd, 'sync', '--relink')[0] == 0 and of(A, '11111111') == phone1 and not of(B, '11111111')
     cas.save_state(sd, {})
@@ -1261,7 +1261,7 @@ def main():
     # the original is gone, or its links have a format we don't know: the second session keeps the messages
     for change in ('deleted', 'odd', 'two accounts'):
         r, sd, of = phone('phone-' + change, '0.1.6', known=False)
-        session(r, A, '55555555', t0 + 9, title='phone 1', lastActivityAt=900, **twin)
+        session(r, A, '55555555', t0 + 9, title='second', lastActivityAt=900, **twin)
         if change == 'deleted':
             os.remove(path(r, A, J['11111111']))
             put(r, A, 'deleted_' + uid('11111111'), 9999)
@@ -1276,7 +1276,7 @@ def main():
         for extra in ((), ('--relink',)):
             r, sd, of = phone('phone-same' + second + ''.join(extra), known=False)
             for x in (A, B):
-                session(r, x, second, t0, title='phone 1', createdAt=2000, lastActivityAt=900, **twin)
+                session(r, x, second, t0, title='second', createdAt=2000, lastActivityAt=900, **twin)
             assert run(r, sd)[0] == 0 and not of(A, '11111111') and not of(A, second) and len(cas.load_state(sd)['old_spawns']) == 3
             put(r, A, J['33333333'], {**get(r, A, J['33333333']), 'bridgeSessionIds': ['session_01AAAAn']})
             rc, out = run(r, sd, 'sync', *extra)
@@ -1288,7 +1288,7 @@ def main():
     r, sd, of = phone('phone-rotated', '0.1.6', known=False)
     for b in cas.backups(sd):
         shutil.rmtree(os.path.join(sd, 'backups', b))
-    session(r, A, '55555555', t0 + 9, title='phone 1', createdAt=later(), lastActivityAt=900, **twin)
+    session(r, A, '55555555', t0 + 9, title='second', createdAt=later(), lastActivityAt=900, **twin)
     rc, out = run(r, sd)
     assert rc == 0 and '"phone 1"' in out and '"phone 2"' not in out and '--relink' in out and cas.load_state(sd)['old_spawns'] == {}, out
     assert run(r, sd, 'sync', '--relink')[0] == 0 and of(A, '11111111') == phone1 and of(A, '55555555') == {'bridgeSessionIds': []}
@@ -1297,7 +1297,7 @@ def main():
 
     # the user deletes the second session instead: what it showed is remembered, so the original gets its messages back
     r, sd, of = phone('phone-gone', '0.1.6', known=False)
-    session(r, A, '55555555', t0 + 9, title='phone 1', createdAt=later(), lastActivityAt=900, **twin)
+    session(r, A, '55555555', t0 + 9, title='second', createdAt=later(), lastActivityAt=900, **twin)
     assert run(r, sd)[0] == 0 and not of(A, '11111111')
     os.remove(path(r, A, J['55555555']))
     put(r, A, 'deleted_' + uid('55555555'), later())
@@ -1322,7 +1322,7 @@ def main():
                 if not backed:
                     for b in cas.backups(sd):
                         shutil.rmtree(os.path.join(sd, 'backups', b))
-                session(r, A, second, t0 + 9, title='phone 1', createdAt=later(), lastActivityAt=900, **twin)
+                session(r, A, second, t0 + 9, title='second', createdAt=later(), lastActivityAt=900, **twin)
                 real, left = cas.atomic_write, [stop]
 
                 def stops(p_, *a):
@@ -1353,7 +1353,7 @@ def main():
     r, sd, of = phone('phone-detached2', '0.1.6', known=False)
     for b in cas.backups(sd):
         shutil.rmtree(os.path.join(sd, 'backups', b))
-    session(r, A, '55555555', t0 + 9, title='phone 1', createdAt=later(), lastActivityAt=900,
+    session(r, A, '55555555', t0 + 9, title='second', createdAt=later(), lastActivityAt=900,
             bridgeSessionIds=['cse_01AAAAp1'], remoteControlSpawn={**spawn('cse_01AAAAp1'), 'detachedAt': 5})
     assert run(r, sd, 'sync', '--relink')[0] == 0 and of(A, '11111111') == phone1, of(A, '11111111')
 
@@ -1366,14 +1366,14 @@ def main():
     # the clearing is still to come and there is a second session already: one run is enough, and only --relink moves anything
     for extra in ((), ('--relink',)):
         r, sd, of = phone('phone-both' + ''.join(extra), known=False)
-        session(r, A, '55555555', t0 + 9, title='phone 1', createdAt=later(), lastActivityAt=900, **twin)
+        session(r, A, '55555555', t0 + 9, title='second', createdAt=later(), lastActivityAt=900, **twin)
         rc, out = run(r, sd, 'sync', *extra)
         assert rc == 0 and bound_to(r, A, 'cse_01AAAAp1') == [S['11111111' if extra else '55555555']] and ('run: cdswap sync --relink' in out) == (not extra), out
         assert bound_to(r, A, 'cse_01AAAAp2') == [S['22222222']] and not cas.plan_now(r, sd, bool(extra))['writes'], extra
 
     # the second session was deleted in B and is still used in A: it is left alone, so it keeps the messages
     r, sd, of = phone('phone-left', '0.1.6', known=False)
-    session(r, A, '55555555', t0 + 9, title='phone 1', createdAt=later(), lastActivityAt=200, **twin)
+    session(r, A, '55555555', t0 + 9, title='second', createdAt=later(), lastActivityAt=200, **twin)
     assert run(r, sd)[0] == 0
     os.remove(path(r, B, J['55555555']))
     put(r, B, 'deleted_' + uid('55555555'), 300)
@@ -1452,8 +1452,8 @@ def main():
     st = cas.load_state(sd)
     st['old_links'][S['11111111']].insert(0, 'cse_01AAAAa0')
     cas.save_state(sd, st)
-    session(r, A, '55555555', t0 + 9, title='phone 1', createdAt=later(), lastActivityAt=900, **twin)
-    session(r, A, '66666666', t0 + 9, title='phone 1', createdAt=later(), lastActivityAt=900, bridgeSessionIds=['cse_01AAAAa0'], remoteControlSpawn=spawn('cse_01AAAAa0'))
+    session(r, A, '55555555', t0 + 9, title='second', createdAt=later(), lastActivityAt=900, **twin)
+    session(r, A, '66666666', t0 + 9, title='second', createdAt=later(), lastActivityAt=900, bridgeSessionIds=['cse_01AAAAa0'], remoteControlSpawn=spawn('cse_01AAAAa0'))
     assert run(r, sd, 'sync', '--relink')[0] == 0 and of(A, '11111111') == phone1
     assert of(A, '55555555') == {'bridgeSessionIds': []} and bound_to(r, A, 'cse_01AAAAa0') == [f'local_{uid("66666666")}'], of(A, '66666666')
 
@@ -1477,7 +1477,7 @@ def main():
         put(r, A, J['33333333'], {**get(r, A, J['33333333']), 'remoteControlSpawn': bad})
         assert cas.plan_now(r, sd)['state']['old_spawns'] and cas.plan_now(r, sd, True)['final'][uid(A)][S['33333333']]['remoteControlSpawn'] == bad
 
-    # ── --join: the same session started from the phone in several accounts ──
+    # ── the same session started from the phone in several accounts: they all use the oldest one ──
     def many(name, titles=('work',) * 4, folders=('/x',) * 4, extra=({},) * 4):
         """Four accounts; each started a session from its own phone, one after the other. All are synced; nobody has another one's marker."""
         r, sd = os.path.join(tmp, name, 'Claude', 'claude-code-sessions'), os.path.join(tmp, name, 'state')
@@ -1486,36 +1486,52 @@ def main():
             session(r, x, str(n + 1) * 8, t0 + n, title=titles[n], createdAt=1000 + n, lastActivityAt=100 + n, **{'bridgeSessionIds': [i], 'remoteControlSpawn': spawn(i, folder=folders[n]), **extra[n]})
         return r, sd, lambda x, k: {f: v for f, v in (get(r, x, f'local_{uid(k)}.json') or {}).items() if f in cas.REMOTE_LOCAL}
 
+    def named(r, title='work'):   # after a sync: the four get one name, in every account
+        for x in (A, B, C, D):
+            for k in ('11111111', '22222222', '33333333', '44444444'):
+                put(r, x, J[k], {**get(r, x, J[k]), 'title': title or 'work ' + k[0]})
+
+    def delete_first(r, *where):
+        for x in where:
+            os.remove(path(r, x, J['11111111']))
+            put(r, x, 'deleted_' + uid('11111111'), later())
+
+    apart = ('work 1', 'work 2', 'work 3', 'work 4')
+
     def heard(r):   # {account: the sessions its phone's messages reach}
         return [bound_to(r, x, f'cse_01{x[0].upper() * 4}j') for x in (A, B, C, D)]
 
     first, alone = S['11111111'], [[S[k]] for k in ('11111111', '22222222', '33333333', '44444444')]
     r, sd, of = many('join')
-    rc, out = run(r, sd)
-    assert rc == 0 and heard(r) == alone and 'cdswap sync --join' in out and out.count('"work"') == 1 and '--relink' not in out, out
-    p = cas.plan_now(r, sd)
-    assert not p['writes'] and p['join'] == 1 and p['relink'] == 0, 'a sync or a switch never joins by itself'
     before = snap(r)
-    rc, out = run(r, sd, 'sync', '--join', '--dry-run')
-    assert rc == 0 and snap(r) == before and '3 more phone session(s)' in out, out
-    rc, out = run(r, sd, 'sync', '--join')
+    rc, out = run(r, sd, 'sync', '--dry-run')
+    assert rc == 0 and snap(r) == before and '3 more phone session(s)' in out and out.count('"work"') == 1 and '--relink' not in out, out
+    rc, out = run(r, sd)
     assert rc == 0 and heard(r) == [[first]] * 4 and '3 more phone session(s)' in out and 'get their messages again' not in out, out
     for x in (A, B, C, D):
         i = f'cse_01{x[0].upper() * 4}j'
         assert of(x, '11111111') == {'bridgeSessionIds': [i], 'remoteControlSpawn': spawn(i)}, 'each account keeps its own cloud session'
         assert not any('remoteControlSpawn' in of(x, k) for k in ('22222222', '33333333', '44444444')) and get(r, x, J['44444444'])['title'] == 'work', 'the others stay'
     for again in (False, True):
-        p = cas.plan_now(r, sd, join=again)
-        assert not p['writes'] and not p['notes'] and p['join'] == 0, p['notes']
+        p = cas.plan_now(r, sd, again)
+        assert not p['writes'] and not p['notes'] and not p['moved'], p['notes']
+    named(r, None)
+    assert run(r, sd)[0] == 0 and heard(r) == [[first]] * 4, 'a new name later on changes nothing'
+    # they only happened to have the same name: undo the sync, give them other names, and they stay apart
+    r, sd, of = many('join-undo', titles=apart)
+    assert run(r, sd)[0] == 0 and heard(r) == alone
+    named(r)
+    before = snap(r)
+    assert run(r, sd)[0] == 0 and heard(r) == [[first]] * 4
     assert run(r, sd, 'restore')[0] == 0 and snap(r) == before
+    named(r, None)
+    assert run(r, sd)[0] == 0 and heard(r) == alone and not cas.plan_now(r, sd)['writes']
 
     # one more account later; the title is what the user sees now, whoever changed it
     r, sd, of = many('join-later', titles=('work', 'work ', 'work', 'other'))
-    assert run(r, sd, 'sync', '--join')[0] == 0 and heard(r) == [[first]] * 3 + alone[3:]
+    assert run(r, sd)[0] == 0 and heard(r) == [[first]] * 3 + alone[3:]
     put(r, D, J['44444444'], {**get(r, D, J['44444444']), 'title': 'work', 'lastActivityAt': 999})
-    rc, out = run(r, sd)
-    assert rc == 0 and 'cdswap sync --join' in out and heard(r)[3] == alone[3]
-    assert run(r, sd, 'sync', '--join')[0] == 0 and heard(r) == [[first]] * 4
+    assert run(r, sd)[0] == 0 and heard(r) == [[first]] * 4
 
     # not the same: another folder, archived, started by a program, no title; and a session that nobody started from the phone
     for n, (kw, want) in enumerate([({'folders': ('/x', '/y', '/x', '/x')}, 1), ({'extra': ({}, {'isArchived': True}, {}, {})}, 1), ({'titles': ('work', '', 'work', 'work')}, 1),
@@ -1523,40 +1539,54 @@ def main():
                                     ({'extra': ({}, {'remoteControlSpawn': spawn('cse_01BBBBj', createdByProgram=True)}, {}, {})}, 1),
                                     ({'extra': ({}, {'remoteControlSpawn': spawn('cse_01BBBBj', projectThreadChild=True)}, {}, {})}, 1)]):
         r, sd, of = many(f'join-not{n}', **kw)
-        assert run(r, sd, 'sync', '--join')[0] == 0 and heard(r) == [[first], alone[want], [first], [first]], (n, heard(r))
+        assert run(r, sd)[0] == 0 and heard(r) == [[first], alone[want], [first], [first]], (n, heard(r))
     r, sd, of = many('join-untitled', titles=('', '', 'work', 'work'))
-    assert run(r, sd, 'sync', '--join')[0] == 0 and heard(r) == [*alone[:3], alone[2]]
-    r, sd, of = many('join-mixup', titles=('work', 'work', 'c', 'd'))   # A has an ID that starts like B's: whose they are is unclear, so nothing is offered or moved
+    assert run(r, sd)[0] == 0 and heard(r) == [*alone[:3], alone[2]]
+    r, sd, of = many('join-mixup', titles=('work', 'work', 'c', 'd'))   # A has an ID that starts like B's: whose they are is unclear, so nothing is moved
     put(r, A, J['11111111'], {**get(r, A, J['11111111']), 'bridgeSessionIds': ['cse_01BBBBz', 'cse_01AAAAj']})
-    assert cas.plan_now(r, sd)['join'] == 0 and run(r, sd, 'sync', '--join')[0] == 0 and heard(r) == alone, heard(r)
+    assert not cas.plan_now(r, sd)['moved'] and run(r, sd)[0] == 0 and heard(r) == alone and cas.load_state(sd)['joined'] == {}, heard(r)
     r, sd, of = many('join-plain')
     d = get(r, A, J['11111111'])
     put(r, A, J['11111111'], {k: v for k, v in d.items() if k not in cas.REMOTE_LOCAL})
-    assert run(r, sd, 'sync', '--join')[0] == 0 and heard(r) == [[], alone[1], alone[1], alone[1]], 'the oldest one that was started from a phone'
+    assert run(r, sd)[0] == 0 and heard(r) == [[], alone[1], alone[1], alone[1]], 'the oldest one that was started from a phone'
 
     # an account can have only one per session: the second one stays as it is, and the note says so
     r, sd, of = many('join-two')
     session(r, B, '55555555', t0, title='work', createdAt=2000, lastActivityAt=1, bridgeSessionIds=['cse_01BBBBk'], remoteControlSpawn=spawn('cse_01BBBBk'))
-    rc, out = run(r, sd, 'sync', '--join')
+    rc, out = run(r, sd)
     assert rc == 0 and heard(r) == [[first]] * 4 and bound_to(r, B, 'cse_01BBBBk') == [S['55555555']] and 'not every phone session named "work"' in out, out
     p = cas.plan_now(r, sd)
-    assert not p['writes'] and not p['notes'], 'and a plain sync does not go on about it'
+    assert not p['writes'] and not p['notes'] and '01BBBBk' not in p['state']['joined'], 'and the next sync does not go on about it'
+    # the shared session is deleted: B's own one goes back to the phone it was for, not to the second one's
+    r, sd, of = many('join-two-gone')
+    session(r, B, '55555555', t0, title='work', createdAt=2000, lastActivityAt=1, bridgeSessionIds=['cse_01BBBBa'], remoteControlSpawn=spawn('cse_01BBBBa'))
+    assert run(r, sd)[0] == 0 and heard(r) == [[first]] * 4
+    delete_first(r, A)
+    assert run(r, sd)[0] == 0 and heard(r) == [[]] + [alone[1]] * 3 and bound_to(r, B, 'cse_01BBBBa') == [S['55555555']], heard(r)
+
+    # the app opened a second session for a joined phone, under another name: only the user can say which one to keep
+    r, sd, of = many('join-taken')
+    assert run(r, sd)[0] == 0
+    session(r, B, '55555555', t0, title='new', createdAt=later(), lastActivityAt=1, bridgeSessionIds=['cse_01BBBBj'], remoteControlSpawn=spawn('cse_01BBBBj'))
+    put(r, B, J['11111111'], {k: v for k, v in get(r, B, J['11111111']).items() if k not in cas.REMOTE_LOCAL})
+    rc, out = run(r, sd)
+    assert rc == 0 and 'cdswap sync --relink' in out and heard(r)[1] == [S['55555555']], out
+    assert run(r, sd, 'sync', '--relink')[0] == 0 and heard(r) == [[first]] * 4
 
     # Remote Control was turned on by hand in the oldest one before: that link goes, the phone's one comes
-    r, sd, of = many('join-hand')
+    r, sd, of = many('join-hand', titles=apart)
     assert run(r, sd)[0] == 0
     put(r, B, J['11111111'], {**get(r, B, J['11111111']), 'bridgeSessionIds': ['session_01BBBBh'], 'remoteControlUserEnabled': True})
-    assert run(r, sd, 'sync', '--join')[0] == 0 and heard(r) == [[first]] * 4
+    named(r)
+    assert run(r, sd)[0] == 0 and heard(r) == [[first]] * 4
     assert of(B, '11111111') == {'bridgeSessionIds': ['session_01BBBBh', 'cse_01BBBBj'], 'remoteControlSpawn': spawn('cse_01BBBBj')}, of(B, '11111111')
 
-    # after an update from 0.1.6: A's phone session was cleared and taken over by a second one, and B has its own. One --join does it all
+    # after an update from 0.1.6: A's phone session was cleared and taken over by a second one, and B has its own. One sync does it all
     r, sd, of = phone('join-old', '0.1.6', known=False)
     session(r, A, '55555555', t0 + 9, title='phone 1', createdAt=later(), lastActivityAt=900, **twin)
     session(r, B, '44444444', t0 + 9, title='phone 1', createdAt=later() + 1, lastActivityAt=901, bridgeSessionIds=['cse_01BBBBj'], remoteControlSpawn=spawn('cse_01BBBBj'))
     rc, out = run(r, sd)
-    assert rc == 0 and 'cdswap sync --relink' in out and 'cdswap sync --join' in out, out
-    rc, out = run(r, sd, 'sync', '--join')
-    assert rc == 0 and bound_to(r, A, 'cse_01AAAAp1') == bound_to(r, B, 'cse_01BBBBj') == [first], out
+    assert rc == 0 and '--relink' not in out and bound_to(r, A, 'cse_01AAAAp1') == bound_to(r, B, 'cse_01BBBBj') == [first], out
     p = cas.plan_now(r, sd)
     assert not p['writes'] and not p['notes'], p['notes']
 
@@ -1567,8 +1597,8 @@ def main():
     assert run(r, sd)[0] == 0
     put(r, A, J['33333333'], {**get(r, A, J['33333333']), 'bridgeSessionIds': ['session_01AAAAn']})
     put(r, B, J['33333333'], {**get(r, B, J['33333333']), 'bridgeSessionIds': ['session_01BBBBn']})
-    assert run(r, sd)[0] == 0 and bound_to(r, A, 'cse_01AAAAp1') == [first] and bound_to(r, B, 'cse_01BBBBj') == [S['44444444']]
-    assert run(r, sd, 'sync', '--join')[0] == 0 and bound_to(r, B, 'cse_01BBBBj') == [first]
+    assert run(r, sd)[0] == 0 and bound_to(r, A, 'cse_01AAAAp1') == [first] and bound_to(r, B, 'cse_01BBBBj') == [S['44444444']]   # it gets its own back first
+    assert run(r, sd)[0] == 0 and bound_to(r, B, 'cse_01BBBBj') == [first]
     for again in (False, True):
         p = cas.plan_now(r, sd, again)
         assert not p['writes'] and not p['notes'] and bound_to(r, B, 'cse_01BBBBj') == [first], p['notes']
@@ -1582,11 +1612,11 @@ def main():
         put(r, x, 'deleted_' + uid('11111111'), later())
     assert run(r, sd)[0] == 0 and bound_to(r, B, 'cse_01BBBBj') == [S['44444444']]
 
-    # a second session took over the same cloud session: that is for --relink, not for --join
+    # the app opened a second session for the same phone, under the same name: the oldest one gets the messages back
     r, sd, of = phone('join-relink', '0.1.6', known=False)
     session(r, A, '55555555', t0 + 9, title='phone 1', createdAt=later(), lastActivityAt=900, **twin)
-    p = cas.plan_now(r, sd)
-    assert p['join'] == 0 and p['relink'] == 1, p['notes']
+    rc, out = run(r, sd)
+    assert rc == 0 and bound_to(r, A, 'cse_01AAAAp1') == [first] and '--relink' not in out and not cas.plan_now(r, sd)['writes'], out
 
     # the same with the app open: cdswap plans again after quitting it
     r, sd, of = many('join-open')
@@ -1595,7 +1625,7 @@ def main():
         cas.DEFAULT_ROOT, cas.PROJECTS, cas.app_running, cas.app_elsewhere = r, os.path.join(tmp, 'no-projects'), lambda: True, lambda: False
         cas.do_quit, cas.open_app, cas.win_app_procs = lambda: True, lambda: None, lambda: []
         with redirect_stdout(io.StringIO()):
-            assert cas.main(['sync', '--join', '-y', '--root', r, '--state', sd]) == 0
+            assert cas.main(['sync', '-y', '--root', r, '--state', sd]) == 0
         assert heard(r) == [[first]] * 4
     finally:
         cas.DEFAULT_ROOT, cas.PROJECTS, cas.app_running, cas.app_elsewhere, cas.do_quit, cas.open_app, cas.win_app_procs = real_state[:7]
@@ -1603,48 +1633,50 @@ def main():
             os.environ['CLAUDECODE'] = real_state[7]
 
     # the shared session is deleted, in one account only: every other phone goes back to the session it had, not to a new empty one
-    r, sd, of = many('join-gone')
-    assert run(r, sd, 'sync', '--join')[0] == 0
-    st = cas.load_state(sd)
-    cas.save_state(sd, {**st, 'version': 0})   # what is remembered survives a new state format
-    assert cas.plan_now(r, sd)['state']['phones'] == st['phones'] and len(st['phones']['01BBBBj']) == 2
-    os.remove(path(r, A, J['11111111']))
-    put(r, A, 'deleted_' + uid('11111111'), later())
-    rc, out = run(r, sd)
-    assert rc == 0 and heard(r) == [[], *alone[1:]] and '3 session(s) started from the phone' in out and get(r, B, J['11111111']) is None, out
-    assert of(B, '22222222') == {'bridgeSessionIds': ['cse_01BBBBj'], 'remoteControlSpawn': spawn('cse_01BBBBj')} and 'cdswap sync --join' in ' '.join(cas.plan_now(r, sd)['notes'])
-    assert not cas.plan_now(r, sd)['writes'] and cas.load_state(sd)['joined'] == {}
-    assert run(r, sd, 'sync', '--join')[0] == 0 and heard(r) == [[]] + [[S['22222222']]] * 3
-    # the shared one is gone and B's phone wrote before the next sync, so the app opened a new session: B goes on there, without advice that does nothing
-    r, sd, of = many('join-gone-new')
-    assert run(r, sd, 'sync', '--join')[0] == 0
-    for x in (A, B, C, D):
-        os.remove(path(r, x, J['11111111']))
-        put(r, x, 'deleted_' + uid('11111111'), later())
-    session(r, B, '55555555', t0, title='work', createdAt=later(), lastActivityAt=1, bridgeSessionIds=['cse_01BBBBj'], remoteControlSpawn=spawn('cse_01BBBBj'))
-    rc, out = run(r, sd)
-    assert rc == 0 and heard(r) == [[], [S['55555555']], *alone[2:]] and '--relink' not in out, out
+    for title, want, said in ((None, alone[1:], ('3 session(s) started from the phone',)), ('work', [alone[1]] * 3, ('1 session(s) started from the phone', '2 more phone session(s)'))):
+        r, sd, of = many(f'join-gone{title}')
+        assert run(r, sd)[0] == 0
+        named(r, title)
+        st = cas.load_state(sd)
+        cas.save_state(sd, {**st, 'version': 0})   # what is remembered survives a new state format
+        assert cas.plan_now(r, sd)['state']['phones'] == st['phones'] and len(st['phones']['01BBBBj']) == 2
+        delete_first(r, A)
+        rc, out = run(r, sd)
+        assert rc == 0 and heard(r) == [[], *want] and all(x in out for x in said) and get(r, B, J['11111111']) is None, out
+        assert of(B, '22222222') == {'bridgeSessionIds': ['cse_01BBBBj'], 'remoteControlSpawn': spawn('cse_01BBBBj')}
+        p = cas.plan_now(r, sd)
+        assert not p['writes'] and not p['notes'] and set(cas.load_state(sd)['joined']) == ({'01CCCCj', '01DDDDj'} if title else set()), 'one sync does it all'
+    # the shared one is gone and B's phone wrote before the next sync, so the app opened a new session: under another name B goes on there, without advice that does nothing
+    for title, want in (('new', [S['55555555']]), ('work', alone[2])):
+        r, sd, of = many('join-gone-' + title)
+        assert run(r, sd)[0] == 0
+        delete_first(r, A, B, C, D)
+        session(r, B, '55555555', t0, title=title, createdAt=later(), lastActivityAt=1, bridgeSessionIds=['cse_01BBBBj'], remoteControlSpawn=spawn('cse_01BBBBj'))
+        rc, out = run(r, sd)
+        assert rc == 0 and heard(r) == [[], want, alone[2], alone[2]] and '--relink' not in out, (heard(r), out)
+        assert not cas.plan_now(r, sd)['writes']
     # deleted in one account and still used in another: left alone, and so are the phones
     r, sd, of = many('join-left')
-    assert run(r, sd, 'sync', '--join')[0] == 0
+    assert run(r, sd)[0] == 0
     put(r, B, J['11111111'], {**get(r, B, J['11111111']), 'lastActivityAt': later() + 9999})
     for x in (A, C, D):
         os.remove(path(r, x, J['11111111']))
     put(r, A, 'deleted_' + uid('11111111'), later())
-    assert run(r, sd)[0] == 0 and heard(r) == [[], [first], alone[2], alone[3]] and '01BBBBj' in cas.load_state(sd)['joined'], heard(r)
+    assert run(r, sd)[0] == 0 and heard(r) == [[], [first], alone[2], alone[2]] and '01BBBBj' in cas.load_state(sd)['joined'], heard(r)
 
-    # --join leaves other names alone: what only --relink may move stays
+    # other names are left alone: what only --relink may move stays
     r, sd, of = phone('join-only', '0.1.6')
     put(r, A, J['22222222'], {**get(r, A, J['22222222']), 'bridgeSessionIds': ['session_01AAAAy'], 'remoteControlUserEnabled': True})
     for x, k, i in ((A, '44444444', 'cse_01AAAAw'), (B, '55555555', 'cse_01BBBBw')):
         session(r, x, k, t0, title='work', createdAt=later() + int(k[0]), lastActivityAt=5, bridgeSessionIds=[i], remoteControlSpawn=spawn(i))
-    rc, out = run(r, sd, 'sync', '--join')
+    rc, out = run(r, sd)
     assert rc == 0 and bound_to(r, B, 'cse_01BBBBw') == [S['44444444']] and 'cdswap sync --relink' in out and of(A, '22222222')['remoteControlUserEnabled'] is True, out
 
-    # --join stops halfway: every phone's messages always have a place to go, and the next --join finishes it
+    # stopped halfway: every phone's messages always have a place to go, and the next sync finishes it
     for stop in range(1, 7):
-        r, sd, of = many(f'join-stop{stop}')
+        r, sd, of = many(f'join-stop{stop}', titles=apart)
         assert run(r, sd)[0] == 0
+        named(r)
         real, left = cas.atomic_write, [stop]
 
         def stops2(p_, *a):
@@ -1656,13 +1688,11 @@ def main():
         cas.atomic_write = stops2
         try:
             with redirect_stderr(io.StringIO()):
-                stopped = run(r, sd, 'sync', '--join')[0]
+                stopped = run(r, sd)[0]
         finally:
             cas.atomic_write = real
         assert all(heard(r)), (stop, heard(r))
-        rc, out = run(r, sd)
-        assert rc == 0 and ('cdswap sync --join' in out) == (stopped != 0) and all(heard(r)), (stop, stopped, out)
-        assert run(r, sd, 'sync', '--join')[0] == 0 and heard(r) == [[first]] * 4, (stop, heard(r))
+        assert stopped == (3 if stop < 6 else 0) and run(r, sd)[0] == 0 and heard(r) == [[first]] * 4, (stop, stopped, heard(r))
         p = cas.plan_now(r, sd)
         assert not p['writes'] and not p['notes'], p['notes']
 
@@ -1675,7 +1705,7 @@ def main():
         put(r, x, J['33333333'], {**get(r, x, J['33333333']), 'bridgeSessionIds': [i]})
     assert run(r, sd)[0] == 0
     old_state = cas.load_state(sd)
-    assert run(r, sd, 'sync', '--join')[0] == 0 and bound_to(r, B, 'cse_01BBBBj') == [first]
+    assert run(r, sd)[0] == 0 and bound_to(r, B, 'cse_01BBBBj') == [first]
     cas.save_state(sd, old_state)   # the state is written last
     p = cas.plan_now(r, sd, True)
     assert not p['writes'] and p['relink'] == 0 and bound_to(r, B, 'cse_01BBBBj') == [first], p['notes']
@@ -1699,8 +1729,8 @@ def main():
             with open(os.path.join(tmp, f'join-lines{current}', 'Claude', 'cowork-enabled-cli-ops.json'), 'w', encoding='utf-8') as f:
                 json.dump({'ownerAccountId': uid(current)}, f)
         old_files = snap(proj)
-        assert run(r, sd, 'sync', '--join', '--dry-run', '--projects', proj)[0] == 0 and snap(proj) == old_files
-        assert run(r, sd, 'sync', '--join', '--projects', proj)[0] == 0 and heard(r) == [[first]] * 4
+        assert run(r, sd, 'sync', '--dry-run', '--projects', proj)[0] == 0 and snap(proj) == old_files
+        assert run(r, sd, 'sync', '--projects', proj)[0] == 0 and heard(r) == [[first]] * 4
         k = '11111111'
         now = snap(proj)
         assert all(now[f].startswith(old_files[f]) for f in now), 'append only'
@@ -1731,19 +1761,19 @@ def main():
     with open(os.path.join(base, 'sessions', '1.json'), 'w', encoding='utf-8') as f:
         json.dump({'sessionId': '11111111', 'entrypoint': 'cli', 'pid': os.getpid()}, f)
     was_files = snap(proj)
-    p = cas.plan_now(r, sd, join=True)
+    p = cas.plan_now(r, sd)
     assert [os.path.basename(f) for f, _ in cas.plan_links(proj, p, uid(B))] == ['22222222.jsonl']
     os.remove(os.path.join(base, 'sessions', '1.json'))
     assert len(cas.plan_links(proj, p, uid(B))) == 2 and snap(proj) == was_files, 'the next switch makes up for it'
     with open(os.path.join(base, 'Claude', 'cowork-enabled-cli-ops.json'), 'w', encoding='utf-8') as f:
         json.dump({'ownerAccountId': uid(B)}, f)
-    assert run(r, sd, 'sync', '--join')[0] == 0 and snap(proj) == was_files
-    rc, out = run(r, sd, 'sync', '--join', '--projects', proj)
-    assert rc == 0 and 'nothing to do' in out and lines_of(proj, '11111111')[-1][:2] == ('cse_01BBBBj', 6), 'and so does another --join'
+    assert run(r, sd)[0] == 0 and heard(r) == [[first]] * 4 and snap(proj) == was_files
+    rc, out = run(r, sd, 'sync', '--projects', proj)
+    assert rc == 0 and 'nothing to do' in out and snap(proj) == was_files, 'a sync that moves no phone writes no conversation file'
 
     # --relink: the second session knows how far the phone was read; a switch keeps that, even though the ID was cleared once
     r, sd, of = phone('relink-lines', '0.1.6', known=False)
-    session(r, A, '55555555', t0 + 9, title='phone 1', createdAt=later(), lastActivityAt=900, **twin)
+    session(r, A, '55555555', t0 + 9, title='second', createdAt=later(), lastActivityAt=900, **twin)
     proj = os.path.join(tmp, 'relink-lines', 'projects')
     os.makedirs(os.path.join(proj, '-x'))
     for k, n in (('11111111', 7), ('55555555', 9)):
@@ -1770,7 +1800,7 @@ def main():
     for k, i, n in (('11111111', 'cse_01AAAAj', 5), ('22222222', 'cse_01BBBBj', 6)):
         with open(os.path.join(proj, '-x', k + '.jsonl'), 'w', encoding='utf-8', newline='') as f:
             f.write(json.dumps({'type': 'bridge-session', 'sessionId': k, 'bridgeSessionId': i, 'lastSequenceNum': n}, separators=(',', ':')) + '\n')
-    assert run(r, sd, 'sync', '--join', '--projects', proj)[0] == 0
+    assert run(r, sd, 'sync', '--projects', proj)[0] == 0
     for x in (A, B, C, D):
         put(r, x, J['22222222'], {**get(r, x, J['22222222']), 'isArchived': True})
     was_files = snap(proj)
@@ -1780,14 +1810,15 @@ def main():
         f.write(json.dumps({'type': 'bridge-session', 'sessionId': '11111111', 'bridgeSessionId': 'cse_01BBBBj', 'lastSequenceNum': 15}, separators=(',', ':')) + '\n')
     for x in (A, B, C, D):
         put(r, x, J['22222222'], {**get(r, x, J['22222222']), 'isArchived': False})
+    named(r, None)   # so that nobody else joins it
     os.remove(path(r, A, J['11111111']))
     put(r, A, 'deleted_' + uid('11111111'), later())
     with open(os.path.join(tmp, 'join-far', 'Claude', 'cowork-enabled-cli-ops.json'), 'w', encoding='utf-8') as f:
         json.dump({'ownerAccountId': uid(B)}, f)
-    assert run(r, sd, 'sync', '--projects', proj)[0] == 0 and heard(r)[1] == [S['22222222']]   # the only plain sync that writes there: the phone goes back
+    assert run(r, sd, 'sync', '--projects', proj)[0] == 0 and heard(r)[1] == [S['22222222']]
     assert lines_of(proj, '22222222')[-1][:2] == ('cse_01BBBBj', 15) and snap(proj)['-x/11111111.jsonl'.replace('/', os.sep)].startswith(was_files['-x/11111111.jsonl'.replace('/', os.sep)])
 
-    # a plain sync writes no conversation file, whatever it gives back
+    # a sync that moves no phone to another session writes no conversation file, whatever it gives back
     r, sd, of = phone('plain-lines', '0.1.6')
     proj = os.path.join(tmp, 'plain-lines', 'projects')
     os.makedirs(os.path.join(proj, '-x'))
@@ -1834,7 +1865,7 @@ def main():
         with open(os.path.join(proj, '-x', k + '.jsonl'), 'w', encoding='utf-8') as f:
             f.write('{"type":"user"}\n')
     was_files = snap(proj)
-    assert run(r, sd, 'sync', '--join', '--projects', proj)[0] == 0 and snap(proj) == was_files and heard(r) == [[first]] * 4, 'nothing known, nothing written'
+    assert run(r, sd, 'sync', '--projects', proj)[0] == 0 and snap(proj) == was_files and heard(r) == [[first]] * 4, 'nothing known, nothing written'
     with open(os.path.join(proj, '-x', '22222222.jsonl'), 'a', encoding='utf-8') as f:
         f.write('{"type":"bridge-session","sessionId":"22222222","bridgeSessionId":"cse_01BBBBj","lastSequenceNum":8}\n')
     cas.add_links(cas.plan_links(proj, cas.plan_now(r, sd), uid(B)))
@@ -1842,7 +1873,7 @@ def main():
     assert run(r, sd, 'restore')[0] == 0
     with open(os.path.join(proj, '-x', '22222222.jsonl'), 'a', encoding='utf-8') as f:
         f.write('{"type":"bridge-session","sessionId":"22222222"}\n')
-    rc, out = run(r, sd, 'sync', '--join', '--projects', proj)
+    rc, out = run(r, sd, 'sync', '--projects', proj)
     assert rc == 0 and 'left alone' in out and heard(r) == [[first]] * 4, out
 
     # ── missing app: friendly message, exit 2, and nothing created ──

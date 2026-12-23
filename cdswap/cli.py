@@ -395,15 +395,15 @@ def all_links(copies):
     return list(dict.fromkeys(i for c in copies.values() for i in link_ids(c['data']) or []))
 
 
-def plan_now(root, state_dir, relink=False, join=False):
+def plan_now(root, state_dir, relink=False):
     """plan() with the saved state, plus what 0.1.5 cleared if the state doesn't have it yet."""
     state = load_state(state_dir)
     if 'old_links' not in state or 'old_spawns' not in state:
         state['cleared'], state['cleared_spawns'] = cleared_links(state_dir, tuple(backups(state_dir)))
-    return plan(root, state, relink, join)
+    return plan(root, state, relink)
 
 
-def plan(root, state, relink=False, join=False):
+def plan(root, state, relink=False):
     if state.get('version') != STATE_VERSION:
         state = {k: state[k] for k in ('old_links', 'cleared', 'old_spawns', 'cleared_spawns', 'owners', 'joined', 'phones') if k in state}
     prev = set(state.get('homes', {}))   # accounts in the last sync; a newly added account can't signal a deletion
@@ -506,11 +506,13 @@ def plan(root, state, relink=False, join=False):
                 for i in ids:
                     seen.setdefault(i[:6], set()).add(a)
     owner = {k: min(v) for k, v in seen.items() if len(v) == 1}
-    # Sessions that several accounts started from the phone, with the same name and folder: --join lets them all use the oldest one.
+    # Sessions that were started from the phone with the same name and folder, in whatever account: they all use the oldest one.
     # Every account keeps its own marker, so the oldest session can get the messages of one cloud session per account.
     joined, eldest, same, busy = dict(state.get('joined') or {}), {}, {}, []   # joined: {cloud session: who gets its messages, and who did before}
+    gone = {x: j for x, j in joined.items() if j['to'] not in live}   # the shared session was deleted: each phone goes back to the one it had
+    lost = {(owner.get(x[:6]), j['from']): j['marker'] for x, j in gone.items() if not holds.get(owner.get(x[:6]), {}).get(x)}
     for sid in sorted(live, key=lambda s: (born(s), s)):
-        marks = {a: remote(a, sid)[SPAWN] for a in accts if spawn_id(remote(a, sid).get(SPAWN))}
+        marks = {a: m for a in accts for m in [remote(a, sid).get(SPAWN) or lost.get((a, sid))] if spawn_id(m)}
         m = next(iter(marks.values()), old_spawns.get(sid))
         if not m or m.get('rcChild') or m.get('createdByProgram') or m.get('projectThreadChild'):
             continue
@@ -520,21 +522,19 @@ def plan(root, state, relink=False, join=False):
         to = eldest.setdefault((d['title'].strip(), os.path.normcase(m['folder'])), sid)
         for a, m in marks.items() if to != sid else ():
             x = spawn_id(m)
-            has = spawn_id(remote(a, to).get(SPAWN)) or same.get((a, to), {}).get('x', '')
+            has = spawn_id(remote(a, to).get(SPAWN) or lost.get((a, to))) or same.get((a, to), {}).get('x', '')
             if has in ('', x) and owner.get(x[:6]) == a:
                 same[a, to] = {'x': x, 'from': sid, 'marker': {k: v for k, v in m.items() if k != 'detachedAt'}}
             else:
                 busy.append(to)
         x, its = spawn_id(old_spawns.get(sid)), {spawn_id(remote(a, to).get(SPAWN)) for a in accts} | {spawn_id(old_spawns.get(to))}
-        if to != sid and x and x not in joined and x in its and its - {x, ''}:   # an interrupted --join; with x alone it is the app's second session
+        if to != sid and x and x not in joined and x in its:   # an interrupted run: the marker moved, but the state wasn't written
             joined[x] = {'to': to, 'from': sid, 'marker': old_spawns[sid]}
-    if join:
-        joined.update({s['x']: {'to': to, 'from': s['from'], 'marker': s['marker']} for (_, to), s in same.items()})
-    # The shared session was deleted: each phone goes back to the session it had before
-    home = {x: j['marker'] for x, j in joined.items() if j['to'] not in live}
+    joined.update({s['x']: {'to': to, 'from': s['from'], 'marker': s['marker']} for (_, to), s in same.items()})
+    home = {x: j['marker'] for x, j in gone.items()}
     # Which session was a cloud session started in? If several had its marker (the clearing hit a second session too), the oldest one.
     origin, origins, oldest = {}, {}, sorted((old_links.keys() | old_spawns.keys()) & live, key=lambda s: (born(s), s))
-    for sid, xs in [(j['from' if x in home else 'to'], [x]) for x, j in sorted(joined.items()) if x in home or j['to'] in live] + [(s, [spawn_id(old_spawns.get(s))]) for s in oldest] + [(s, map(bare, old_links.get(s, []))) for s in oldest]:
+    for sid, xs in [(j['to' if j['to'] in live else 'from'], [x]) for x, j in sorted(joined.items())] + [(s, [spawn_id(old_spawns.get(s))]) for s in oldest] + [(s, map(bare, old_links.get(s, []))) for s in oldest]:
         for x in xs:
             if x and x not in origin:
                 origin[x] = sid
@@ -553,11 +553,11 @@ def plan(root, state, relink=False, join=False):
             others = [o for o in holds[a].get(x, []) if o != sid]
             if any(o not in live or link_ids(remote(a, o)) is None for o in [sid, *others]):
                 continue   # in use after it was deleted elsewhere, or a format we don't know: leave everything as it is
-            if others and x in home:   # the shared session is gone and the app opened a new one for the phone: go on in that one
+            if others and x in home and (a, sid) not in same:   # the shared session is gone and the app opened a new one for the phone: go on in that one
                 continue
             # Taken over by a second session, or a newer Remote Control link was made here: only the user can say which to keep
             newer = SPAWN not in d and any(bare(i) not in map(bare, old_links.get(sid, [])) for i in link_ids(d))
-            if (others or newer) and not relink and not (join and (a, sid) in same):
+            if (others or newer) and not relink and (a, sid) not in same:
                 split.append(sid)
                 continue
             # The app marks a copy that another account opened as detached, never takes that back, and then delivers nothing to it
@@ -636,7 +636,7 @@ def plan(root, state, relink=False, join=False):
     writes += last
     new_state['sessions'], new_state['old_links'], new_state['old_spawns'] = sess_state, old_links, old_spawns
     new_state['owners'] = {**known, **owner}   # only what is certain: two accounts with one start may be a passing mix-up
-    done = {(a, to) for (a, to), s in same.items() if join and spawn_id(give[a].get(to)) == s['x']}
+    done = {(a, to) for (a, to), s in same.items() if spawn_id(give[a].get(to)) == s['x']}
     new_state['joined'] = {x: j for x, j in joined.items() if j['to'] in live or j['to'] in left}
     phones = {x: list(c) for x, c in (state.get('phones') or {}).items()}   # {cloud session: every conversation that got its messages}, for plan_links()
     for a, A in accts.items():
@@ -654,14 +654,9 @@ def plan(root, state, relink=False, join=False):
                        f'Remote Control：另外 {len(done)} 個手機 session 改用同名裡最早的那個：{names(to for a, to in sorted(done))}。'
                        '它們原本開出來的 session 會留在清單上，但不會再收到手機的訊息'))
     rest = busy + [k[1] for k in same if k not in done]
-    if join and rest:
+    if done and rest:   # say it once, not at every sync
         notes.append(t(f'Remote Control: not every phone session named {names(rest)} could be joined. The usual reason: that account already has one that uses it; go on in that one on the phone',
                        f'Remote Control：{names(rest)} 有同名的手機 session 沒有併進來。通常是因為那個帳號已經有一個在用它了，手機上請用原本那個'))
-    offer = [to for (_, to), s in same.items() if origin.get(s['x']) != to] if not join else []
-    if offer:
-        notes.append(t(f'Remote Control: {names(offer)} was started from the phone in more than one account, each with its own conversation. '
-                       'To let them all use the oldest one, run: cdswap sync --join',
-                       f'Remote Control：{names(offer)} 在不只一個帳號的手機上開過，現在各是各的對話。要讓它們都用最早的那個，請跑：cdswap sync --join'))
     respawned = {sid for a, g in give.items() for sid in g if (a, sid) not in done}
     if respawned:
         notes.append(t(f'Remote Control: {len(respawned)} session(s) started from the phone or claude.ai get their messages again',
@@ -744,7 +739,7 @@ def plan(root, state, relink=False, join=False):
     # ── sidebar groups: only record a template, write no files (see capture_groups) ──
     groups_note = capture_groups(root, homes, state, new_state)
 
-    return {'homes': homes, 'skipped': skipped, 'warns': warns, 'accts': accts, 'final': final, 'owner': owner, 'relink': len(set(split)), 'join': len(set(offer)), 'home': any(spawn_id(m) in home for g in give.values() for m in g.values()), 'writes': writes,
+    return {'homes': homes, 'skipped': skipped, 'warns': warns, 'accts': accts, 'final': final, 'owner': owner, 'relink': len(set(split)), 'moved': bool(done) or any(spawn_id(m) in home for g in give.values() for m in g.values()), 'writes': writes,
             'removes': removes, 'conflicts': conflicts, 'count': count, 'sched_report': sched_report,
             'groups_note': groups_note, 'notes': notes, 'state': new_state}
 
@@ -1541,7 +1536,6 @@ Commands:
   cdswap sync                      sync sessions, archive and routines, and save the current account's sidebar groups as the template
   cdswap sync --dry-run            preview only; works while the app is open
   cdswap sync --relink             also send messages from the phone back to the session they were started in (only when a sync asks for it)
-  cdswap sync --join               also let the sessions that several accounts started from the phone under the same name all use the oldest one
   cdswap groups [--json]           the group template (the version for the current account; /cdswap-groups in the app uses it)
   cdswap link-cli [on|off]         when switching the app, also switch the terminal's cswap to the same account (default off)
   cdswap restore [backup-id]       undo a sync (default: the latest; a restore can itself be undone)
@@ -1574,7 +1568,6 @@ Commands:
   cdswap sync                      同步 session／封存／routine，並記下目前帳號的側邊欄分組當範本
   cdswap sync --dry-run            只預覽，app 開著也可以
   cdswap sync --relink             另外讓手機那邊的訊息回到原本的 session（同步時有提示才需要）
-  cdswap sync --join               另外讓各帳號從手機開的同名 session 都用最早的那一個
   cdswap groups [--json]           分組範本（套用到目前帳號的版本；app 裡打 /cdswap-groups 會用它）
   cdswap link-cli [on|off]         切 app 時終端機 cswap 也跟著切到同一個帳號（預設 off）
   cdswap restore [備份編號]        退回某次同步（預設最近一次；還原本身也能再撤銷）
@@ -1744,7 +1737,6 @@ def main(argv=None):
     ap.add_argument('--json', action='store_true')
     ap.add_argument('--new', action='store_true')
     ap.add_argument('--relink', action='store_true')
-    ap.add_argument('--join', action='store_true')
     ap.add_argument('--applied', action='store_true')
     ap.add_argument('--applying', action='store_true')
     ap.add_argument('-y', '--yes', action='store_true')
@@ -1994,13 +1986,13 @@ def main(argv=None):
 
         def phone_links(p):   # the phone's messages may go to another conversation now
             projects, cur = args.projects or (PROJECTS if real else None), current_account(root)
-            if (args.relink or args.join or p['home']) and projects and cur in p['homes']:
+            if (args.relink or p['moved']) and projects and cur in p['homes']:
                 try:
                     add_links(plan_links(projects, p, cur))
                 except (FormatError, OSError) as e:
                     print(t(f'  ⚠️ Remote Control links left alone: {e}', f'  ⚠️ Remote Control 連結沒有動：{e}'), flush=True)
 
-        p = plan_now(root, args.state, args.relink, args.join)
+        p = plan_now(root, args.state, args.relink)
         report(p)
         if args.dry_run:
             print(t('(Preview only; no files were written)', '（預覽模式，沒有寫入任何檔）'))
@@ -2018,7 +2010,7 @@ def main(argv=None):
             closed = True
             if not do_quit():
                 return 3
-            p = plan_now(root, args.state, args.relink, args.join)   # the app may have written files while quitting: plan again
+            p = plan_now(root, args.state, args.relink)   # the app may have written files while quitting: plan again
             print(t('— App closed; results after rescanning —', '— app 已關閉，重新掃描後的結果 —'))
             report(p)
         bid = apply(root, args.state, p['writes'], p['removes'], p['state'])
