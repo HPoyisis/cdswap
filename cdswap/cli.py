@@ -18,6 +18,7 @@ import contextlib
 import functools
 import hashlib
 import json
+import mmap
 import os
 import pathlib
 import re
@@ -394,17 +395,17 @@ def all_links(copies):
     return list(dict.fromkeys(i for c in copies.values() for i in link_ids(c['data']) or []))
 
 
-def plan_now(root, state_dir, relink=False):
+def plan_now(root, state_dir, relink=False, join=False):
     """plan() with the saved state, plus what 0.1.5 cleared if the state doesn't have it yet."""
     state = load_state(state_dir)
     if 'old_links' not in state or 'old_spawns' not in state:
         state['cleared'], state['cleared_spawns'] = cleared_links(state_dir, tuple(backups(state_dir)))
-    return plan(root, state, relink)
+    return plan(root, state, relink, join)
 
 
-def plan(root, state, relink=False):
+def plan(root, state, relink=False, join=False):
     if state.get('version') != STATE_VERSION:
-        state = {k: state[k] for k in ('old_links', 'cleared', 'old_spawns', 'cleared_spawns', 'owners') if k in state}
+        state = {k: state[k] for k in ('old_links', 'cleared', 'old_spawns', 'cleared_spawns', 'owners', 'joined', 'phones') if k in state}
     prev = set(state.get('homes', {}))   # accounts in the last sync; a newly added account can't signal a deletion
     homes, skipped, warns = discover(root, state.get('homes', {}))
     pool = {}   # equal values shared across all accounts (see share())
@@ -448,6 +449,24 @@ def plan(root, state, relink=False):
 
     def born(sid):
         return max([t for c in copies_of(sid).values() for t in [c['data'].get('createdAt')] if isinstance(t, (int, float))], default=0)
+    def merge(sid, copies):
+        """(the copy with the latest conversation, the data all copies add up to, the accounts whose pin isn't trusted yet)"""
+        # conversation progress follows the copy with the latest activity (so an old copy can't overwrite newer progress)
+        _, w = max(copies.items(), key=lambda kv: (activity(kv[1]), kv[1]['mtime_ns'], kv[0]))
+        merged, base = dict(w['data']), base_sess.get(sid)
+        held = set()   # accounts whose pin changes aren't trusted yet: keep their isStarred as is (it mirrors that account's app UI)
+        if base is not None:
+            for f in STATE_FIELDS:
+                chg = {a: c for a, c in copies.items() if c['data'].get(f) != base.get(f)}
+                if f == 'isStarred':
+                    held = {a for a in chg if a not in pins_ok}
+                    chg = {a: c for a, c in chg.items() if a in pins_ok}
+                src = max(chg.values(), key=lambda c: c['mtime_ns'])['data'] if chg else base
+                if f in src:
+                    merged[f] = src[f]
+                else:
+                    merged.pop(f, None)
+        return w, merged, held
     for sid in sorted(left) if first else []:   # never cleared: they must teach nothing even when the marker is gone one day
         ids = list(dict.fromkeys(old_links.get(sid, []) + all_links(copies_of(sid))))
         if ids:
@@ -487,9 +506,35 @@ def plan(root, state, relink=False):
                 for i in ids:
                     seen.setdefault(i[:6], set()).add(a)
     owner = {k: min(v) for k, v in seen.items() if len(v) == 1}
+    # Sessions that several accounts started from the phone, with the same name and folder: --join lets them all use the oldest one.
+    # Every account keeps its own marker, so the oldest session can get the messages of one cloud session per account.
+    joined, eldest, same, busy = dict(state.get('joined') or {}), {}, {}, []   # joined: {cloud session: who gets its messages, and who did before}
+    for sid in sorted(live, key=lambda s: (born(s), s)):
+        marks = {a: remote(a, sid)[SPAWN] for a in accts if spawn_id(remote(a, sid).get(SPAWN))}
+        m = next(iter(marks.values()), old_spawns.get(sid))
+        if not m or m.get('rcChild') or m.get('createdByProgram') or m.get('projectThreadChild'):
+            continue
+        d = merge(sid, copies_of(sid))[1]
+        if d.get('isArchived') or not all(isinstance(v, str) and v.strip() for v in (d.get('title'), m.get('folder'))):
+            continue
+        to = eldest.setdefault((d['title'].strip(), os.path.normcase(m['folder'])), sid)
+        for a, m in marks.items() if to != sid else ():
+            x = spawn_id(m)
+            has = spawn_id(remote(a, to).get(SPAWN)) or same.get((a, to), {}).get('x', '')
+            if has in ('', x) and owner.get(x[:6]) == a:
+                same[a, to] = {'x': x, 'from': sid, 'marker': {k: v for k, v in m.items() if k != 'detachedAt'}}
+            else:
+                busy.append(to)
+        x, its = spawn_id(old_spawns.get(sid)), {spawn_id(remote(a, to).get(SPAWN)) for a in accts} | {spawn_id(old_spawns.get(to))}
+        if to != sid and x and x not in joined and x in its and its - {x, ''}:   # an interrupted --join; with x alone it is the app's second session
+            joined[x] = {'to': to, 'from': sid, 'marker': old_spawns[sid]}
+    if join:
+        joined.update({s['x']: {'to': to, 'from': s['from'], 'marker': s['marker']} for (_, to), s in same.items()})
+    # The shared session was deleted: each phone goes back to the session it had before
+    home = {x: j['marker'] for x, j in joined.items() if j['to'] not in live}
     # Which session was a cloud session started in? If several had its marker (the clearing hit a second session too), the oldest one.
     origin, origins, oldest = {}, {}, sorted((old_links.keys() | old_spawns.keys()) & live, key=lambda s: (born(s), s))
-    for sid, xs in [(s, [spawn_id(old_spawns.get(s))]) for s in oldest] + [(s, map(bare, old_links.get(s, []))) for s in oldest]:
+    for sid, xs in [(j['from' if x in home else 'to'], [x]) for x, j in sorted(joined.items()) if x in home or j['to'] in live] + [(s, [spawn_id(old_spawns.get(s))]) for s in oldest] + [(s, map(bare, old_links.get(s, []))) for s in oldest]:
         for x in xs:
             if x and x not in origin:
                 origin[x] = sid
@@ -501,20 +546,22 @@ def plan(root, state, relink=False):
             if SPAWN in d:   # nothing to give back, but an interrupted --relink leaves the second session its marker too
                 xs = [x for x in xs if x == spawn_id(d[SPAWN]) and len(holds[a][x]) > 1]
             else:
-                xs = sorted((x for x in xs if owner.get(x[:6]) == a and (x == mine or x in holds[a])), key=lambda x: (x != mine, x))
+                xs = sorted((x for x in xs if owner.get(x[:6]) == a and (x == mine or x in home or x in holds[a])), key=lambda x: (x != mine, x))
             if not xs:
                 continue
             x = xs[0]
             others = [o for o in holds[a].get(x, []) if o != sid]
             if any(o not in live or link_ids(remote(a, o)) is None for o in [sid, *others]):
                 continue   # in use after it was deleted elsewhere, or a format we don't know: leave everything as it is
+            if others and x in home:   # the shared session is gone and the app opened a new one for the phone: go on in that one
+                continue
             # Taken over by a second session, or a newer Remote Control link was made here: only the user can say which to keep
             newer = SPAWN not in d and any(bare(i) not in map(bare, old_links.get(sid, [])) for i in link_ids(d))
-            if (others or newer) and not relink:
+            if (others or newer) and not relink and not (join and (a, sid) in same):
                 split.append(sid)
                 continue
             # The app marks a copy that another account opened as detached, never takes that back, and then delivers nothing to it
-            give[a][sid] = {k: v for k, v in (d.get(SPAWN) or (old_spawns[sid] if x == mine else remote(a, others[0])[SPAWN])).items()
+            give[a][sid] = {k: v for k, v in (d.get(SPAWN) or (old_spawns[sid] if x == mine else home.get(x) or remote(a, others[0])[SPAWN])).items()
                             if k != 'detachedAt'}
             drop[a].update(dict.fromkeys(others + [sid] * newer, x))
             holds[a][x] = [sid]
@@ -538,22 +585,7 @@ def plan(root, state, relink=False):
                     writes.append((os.path.join(A['dir'], 'deleted_' + sid[len('local_'):]), str(tomb[sid]).encode(), 0o600, None))
             continue
 
-        # conversation progress follows the copy with the latest activity (so an old copy can't overwrite newer progress)
-        _, w = max(copies.items(), key=lambda kv: (activity(kv[1]), kv[1]['mtime_ns'], kv[0]))
-        merged = dict(w['data'])
-        base = base_sess.get(sid)
-        held = set()   # accounts whose pin changes aren't trusted yet: keep their isStarred as is (it mirrors that account's app UI)
-        if base is not None:
-            for f in STATE_FIELDS:
-                chg = {a: c for a, c in copies.items() if c['data'].get(f) != base.get(f)}
-                if f == 'isStarred':
-                    held = {a for a in chg if a not in pins_ok}
-                    chg = {a: c for a, c in chg.items() if a in pins_ok}
-                src = max(chg.values(), key=lambda c: c['mtime_ns'])['data'] if chg else base
-                if f in src:
-                    merged[f] = src[f]
-                else:
-                    merged.pop(f, None)
+        w, merged, held = merge(sid, copies)
         for a in held:
             pins_held[a] = pins_held.get(a, 0) + 1
         sess_state[sid] = {f: merged[f] for f in STATE_FIELDS if f in merged}
@@ -604,16 +636,40 @@ def plan(root, state, relink=False):
     writes += last
     new_state['sessions'], new_state['old_links'], new_state['old_spawns'] = sess_state, old_links, old_spawns
     new_state['owners'] = {**known, **owner}   # only what is certain: two accounts with one start may be a passing mix-up
-    respawned = {sid for g in give.values() for sid in g}
+    done = {(a, to) for (a, to), s in same.items() if join and spawn_id(give[a].get(to)) == s['x']}
+    new_state['joined'] = {x: j for x, j in joined.items() if j['to'] in live or j['to'] in left}
+    phones = {x: list(c) for x, c in (state.get('phones') or {}).items()}   # {cloud session: every conversation that got its messages}, for plan_links()
+    for a, A in accts.items():
+        for d in [*(remote(a, sid) for sid in A['sessions']), *final[a].values()]:
+            x, cli = spawn_id(d.get(SPAWN)), d.get('cliSessionId')
+            if x and isinstance(cli, str) and cli not in phones.setdefault(x, []):
+                phones[x].append(cli)
+    new_state['phones'] = phones
+
+    def names(some):
+        return ', '.join(f'"{(next(final[a][sid].get("title") for a in accts if sid in final[a]) or sid)[:40]}"' for sid in dict.fromkeys(some))
+    if done:
+        notes.append(t(f'Remote Control: {len(done)} more phone session(s) now use the oldest session of the same name: {names(to for a, to in sorted(done))}. '
+                       'The sessions they had opened stay in the list, but get no more messages from the phone',
+                       f'Remote Control：另外 {len(done)} 個手機 session 改用同名裡最早的那個：{names(to for a, to in sorted(done))}。'
+                       '它們原本開出來的 session 會留在清單上，但不會再收到手機的訊息'))
+    rest = busy + [k[1] for k in same if k not in done]
+    if join and rest:
+        notes.append(t(f'Remote Control: not every phone session named {names(rest)} could be joined. The usual reason: that account already has one that uses it; go on in that one on the phone',
+                       f'Remote Control：{names(rest)} 有同名的手機 session 沒有併進來。通常是因為那個帳號已經有一個在用它了，手機上請用原本那個'))
+    offer = [to for (_, to), s in same.items() if origin.get(s['x']) != to] if not join else []
+    if offer:
+        notes.append(t(f'Remote Control: {names(offer)} was started from the phone in more than one account, each with its own conversation. '
+                       'To let them all use the oldest one, run: cdswap sync --join',
+                       f'Remote Control：{names(offer)} 在不只一個帳號的手機上開過，現在各是各的對話。要讓它們都用最早的那個，請跑：cdswap sync --join'))
+    respawned = {sid for a, g in give.items() for sid in g if (a, sid) not in done}
     if respawned:
         notes.append(t(f'Remote Control: {len(respawned)} session(s) started from the phone or claude.ai get their messages again',
                        f'Remote Control：{len(respawned)} 個由手機或 claude.ai 開啟的 session 會重新收到那邊的訊息'))
     if split:
-        titles = [next(final[a][sid].get('title') for a in accts if sid in final[a]) or sid for sid in dict.fromkeys(split)]
-        names = ', '.join(f'"{x[:40]}"' for x in titles)
-        notes.append(t(f'Remote Control: messages from the phone or claude.ai no longer reach {names}; the app puts them in another session. '
+        notes.append(t(f'Remote Control: messages from the phone or claude.ai no longer reach {names(split)}; the app puts them in another session. '
                        'To send them to the original again, run: cdswap sync --relink (nothing is deleted)',
-                       f'Remote Control：手機或 claude.ai 的訊息現在到不了 {names}，app 會放到另一個 session。'
+                       f'Remote Control：手機或 claude.ai 的訊息現在到不了 {names(split)}，app 會放到另一個 session。'
                        '要讓訊息回到原本的 session，請跑：cdswap sync --relink（不會刪除任何東西）'))
     if relinked:
         notes.append(t(f'Remote Control: linked {relinked} old cloud copies to their sessions again, so the app stops listing them separately',
@@ -688,7 +744,7 @@ def plan(root, state, relink=False):
     # ── sidebar groups: only record a template, write no files (see capture_groups) ──
     groups_note = capture_groups(root, homes, state, new_state)
 
-    return {'homes': homes, 'skipped': skipped, 'warns': warns, 'accts': accts, 'final': final, 'owner': owner, 'relink': len(set(split)), 'writes': writes,
+    return {'homes': homes, 'skipped': skipped, 'warns': warns, 'accts': accts, 'final': final, 'owner': owner, 'relink': len(set(split)), 'join': len(set(offer)), 'home': any(spawn_id(m) in home for g in give.values() for m in g.values()), 'writes': writes,
             'removes': removes, 'conflicts': conflicts, 'count': count, 'sched_report': sched_report,
             'groups_note': groups_note, 'notes': notes, 'state': new_state}
 
@@ -1087,62 +1143,104 @@ def open_conversations(projects, wait=10):
         time.sleep(0.5)
 
 
+def link_lines(projects, want, find={}):
+    """(file, conversation, its Remote Control lines) for these conversations. find = {conversation: cloud sessions whose line must not be missed}."""
+    head = b'{"type":"bridge-session",'
+    for folder in ls(projects):
+        for name in ls(os.path.join(projects, folder)):
+            cli, ext = os.path.splitext(name)
+            if ext != '.jsonl' or cli not in want:
+                continue
+            path, recs = os.path.join(projects, folder, name), []
+
+            def take(line, front=False):
+                try:
+                    r = json.loads(line)
+                    if r['sessionId'] != cli:   # a fork's file can start with its parent's lines
+                        return False
+                    bare(r['bridgeSessionId'])
+                except ValueError:   # cut off by a crash
+                    return False
+                except (KeyError, TypeError, AttributeError) as e:
+                    raise FormatError(f'{path}: {e!r}')
+                recs.insert(0 if front else len(recs), r)
+                return True
+            try:
+                with open(path, 'rb') as f:   # ponytail: last 4 MB only (files reach 350 MB); Claude Code repeats the line, seen at most 2.9 MB from the end
+                    f.seek(max(0, f.seek(0, 2) - LINK_TAIL))
+                    for x in (b'\n' + f.read()).split(b'\n' + head)[1:]:
+                        take(head + x.split(b'\n', 1)[0])
+                    for x in sorted(find.get(cli, ())) if f.tell() > LINK_TAIL else ():
+                        if any(bare(r['bridgeSessionId']) == x for r in recs):
+                            continue
+                        with mmap.mmap(f.fileno(), 0, access=mmap.ACCESS_READ) as m:   # other accounts wrote more than that since
+                            at = m.rfind(x.encode())
+                            while at >= 0:
+                                start, end = m.rfind(b'\n', 0, at) + 1, m.find(b'\n', at)
+                                if m[start:start + len(head)] == head and take(m[start:end if end >= 0 else len(m)], True):
+                                    break
+                                at = m.rfind(x.encode(), 0, start)
+            except (OSError, OverflowError):   # e.g. a link to a drive that isn't connected; a file too big for a 32-bit Python: go by what was read
+                pass
+            if recs or cli in find:
+                yield path, cli, recs
+
+
 def plan_links(projects, p, target):
-    """Remote Control lines to append for the account being switched to: [(conversation file, line)]. p is plan()'s result.
+    """Remote Control lines to append for the account the app is signed in to next: [(conversation file, line)]. p is plan()'s result.
 
     Claude Code reconnects to the last 'bridge-session' line of a conversation file, and every account shares those files. If
     that line belongs to another account, the first try after a switch fails ("Previous session is unavailable"). A later line
     wins, so repeat the target account's own latest line, or add an empty one ("start a new one") if the file has none.
     The owner in a line can be wrong (Claude Code carries it over from an earlier line), so go by each account's own list of IDs.
     An ID that was cleared once (old_links) is never used again, whatever its label says: plan() gave it back only to keep the
-    app's list short, and the copy may be archived by now.
+    app's list short, and the copy may be archived by now. The exception is a session that gets messages from the phone: the app
+    itself says which cloud session it wants there, and the line also says how far that one was read (lastSequenceNum). Take the
+    highest number from every conversation that got its messages before, or old messages may be delivered once more.
     """
     try:
         old = {bare(x) for v in (p['state'].get('old_links') or {}).values() for x in v}
         ids = {a: {bare(x) for d in f.values() for x in d.get('bridgeSessionIds') or []} for a, f in p['final'].items()}
         want = {d['cliSessionId'] for d in p['final'][target].values() if d.get('cliSessionId') and not d.get('isArchived')}
+        owner = p['owner']   # {first 6 characters of an ID: the account whose IDs start like that}
+        phone = {}   # {conversation: the cloud session whose messages it gets}
+        for d in p['final'][target].values():
+            x = spawn_id(d.get(SPAWN))
+            if x and 'detachedAt' not in d[SPAWN] and owner.get(x[:6], target) == target and bare((d.get('bridgeSessionIds') or [x])[-1]) == x:
+                phone[d.get('cliSessionId')] = x
+        used, find = {x: cli for cli, x in phone.items()}, {cli: {x} for cli, x in phone.items()}
+        for x, clis in (p['state'].get('phones') or {}).items():
+            for cli in clis if x in used else ():
+                find.setdefault(cli, set()).add(x)
     except (TypeError, AttributeError) as e:
         raise FormatError(f'bridgeSessionIds / cliSessionId: {e!r}')
-    owner = p['owner']   # {first 6 characters of an ID: the account whose IDs start like that}
     own = {i for i in ids[target] - old if owner.get(i[:6], target) == target}
     known = set().union(old, *ids.values())
-    want -= open_conversations(projects)
-    out, head = [], b'{"type":"bridge-session",'
-    for folder in ls(projects):
-        for name in ls(os.path.join(projects, folder)):
-            cli, ext = os.path.splitext(name)
-            if ext != '.jsonl' or cli not in want:
+    busy = open_conversations(projects)   # first: it waits for the app's own processes, which may still write their line
+    files, best = list(link_lines(projects, want | find.keys(), find)), {}
+    for _, _, recs in files:
+        for r in recs:
+            x, n = bare(r['bridgeSessionId']), r.get('lastSequenceNum')
+            if x in used and isinstance(n, int) and (x not in best or n >= best[x]['lastSequenceNum']):
+                best[x] = r
+    out = []
+    for path, cli, recs in files:
+        if cli not in want or cli in busy:   # an open one gets its line at the next switch
+            continue
+        last = bare(recs[-1]['bridgeSessionId']) if recs else ''
+        if recs and recs[-1].get('ownerAccountUuid') == target and last not in known and owner.get(last[:6], target) == target:
+            continue   # labelled as this account's and in nobody's list, e.g. made in a terminal: believe the label
+        mine = best.get(phone.get(cli)) or next((r for r in reversed(recs) if bare(r['bridgeSessionId']) in own
+                                                 and used.get(bare(r['bridgeSessionId']), cli) == cli), None)
+        if mine:
+            new = {**mine, 'sessionId': cli, 'ownerAccountUuid': target, 'ownerOrganizationUuid': os.path.basename(p['homes'][target])}
+            if recs and new == recs[-1]:
                 continue
-            path = os.path.join(projects, folder, name)
-            try:
-                with open(path, 'rb') as f:   # ponytail: last 4 MB only (files reach 350 MB); Claude Code repeats the line, seen at most 2.9 MB from the end
-                    f.seek(max(0, f.seek(0, 2) - LINK_TAIL))
-                    tail = f.read()
-            except OSError:   # e.g. a link to a drive that isn't connected
-                continue
-            recs = []
-            for x in (b'\n' + tail).split(b'\n' + head)[1:]:
-                try:
-                    recs.append(json.loads(head + x.split(b'\n', 1)[0]))
-                except ValueError:   # cut off by a crash
-                    continue
-            try:
-                recs = [r for r in recs if r['sessionId'] == cli]   # a fork's file can start with its parent's lines
-                last = bare(recs[-1]['bridgeSessionId']) if recs else ''
-                if recs and recs[-1].get('ownerAccountUuid') == target and last not in known and owner.get(last[:6], target) == target:
-                    continue   # labelled as this account's and in nobody's list, e.g. made in a terminal: believe the label
-                mine = [r for r in recs if bare(r['bridgeSessionId']) in own][-1:]
-                if mine:
-                    new = {**mine[0], 'ownerAccountUuid': target, 'ownerOrganizationUuid': os.path.basename(p['homes'][target])}
-                    if new == recs[-1]:
-                        continue
-                elif not recs or not recs[-1]['bridgeSessionId']:
-                    continue
-                else:
-                    new = {'type': 'bridge-session', 'sessionId': cli, 'bridgeSessionId': '', 'lastSequenceNum': 0}
-            except (KeyError, TypeError, AttributeError) as e:
-                raise FormatError(f'{path}: {e!r}')
-            out.append((path, compact(new)))
+        elif not last:
+            continue
+        else:
+            new = {'type': 'bridge-session', 'sessionId': cli, 'bridgeSessionId': '', 'lastSequenceNum': 0}
+        out.append((path, compact(new)))
     return out
 
 
@@ -1443,6 +1541,7 @@ Commands:
   cdswap sync                      sync sessions, archive and routines, and save the current account's sidebar groups as the template
   cdswap sync --dry-run            preview only; works while the app is open
   cdswap sync --relink             also send messages from the phone back to the session they were started in (only when a sync asks for it)
+  cdswap sync --join               also let the sessions that several accounts started from the phone under the same name all use the oldest one
   cdswap groups [--json]           the group template (the version for the current account; /cdswap-groups in the app uses it)
   cdswap link-cli [on|off]         when switching the app, also switch the terminal's cswap to the same account (default off)
   cdswap restore [backup-id]       undo a sync (default: the latest; a restore can itself be undone)
@@ -1475,6 +1574,7 @@ Commands:
   cdswap sync                      同步 session／封存／routine，並記下目前帳號的側邊欄分組當範本
   cdswap sync --dry-run            只預覽，app 開著也可以
   cdswap sync --relink             另外讓手機那邊的訊息回到原本的 session（同步時有提示才需要）
+  cdswap sync --join               另外讓各帳號從手機開的同名 session 都用最早的那一個
   cdswap groups [--json]           分組範本（套用到目前帳號的版本；app 裡打 /cdswap-groups 會用它）
   cdswap link-cli [on|off]         切 app 時終端機 cswap 也跟著切到同一個帳號（預設 off）
   cdswap restore [備份編號]        退回某次同步（預設最近一次；還原本身也能再撤銷）
@@ -1644,6 +1744,7 @@ def main(argv=None):
     ap.add_argument('--json', action='store_true')
     ap.add_argument('--new', action='store_true')
     ap.add_argument('--relink', action='store_true')
+    ap.add_argument('--join', action='store_true')
     ap.add_argument('--applied', action='store_true')
     ap.add_argument('--applying', action='store_true')
     ap.add_argument('-y', '--yes', action='store_true')
@@ -1882,8 +1983,8 @@ def main(argv=None):
                 try:
                     n_links = add_links(plan_links(projects, p, target))
                     if n_links:
-                        print(t(f'▸ Remote Control: {n_links} conversation(s) no longer point to another account\'s cloud session',
-                                f'▸ Remote Control：{n_links} 個對話改掉了別帳號的雲端連結'), flush=True)
+                        print(t(f'▸ Remote Control: updated the cloud link of {n_links} conversation(s) for this account',
+                                f'▸ Remote Control：{n_links} 個對話的雲端連結換成這個帳號的'), flush=True)
                 except (FormatError, OSError) as e:   # only this step stops: Remote Control then needs a second try
                     print(t(f'  ⚠️ Remote Control links left alone: {e}', f'  ⚠️ Remote Control 連結沒有動：{e}'), flush=True)
             link_cli(args.state, n)
@@ -1891,13 +1992,22 @@ def main(argv=None):
                     '切換完成。到 app 任一 session 打 /cdswap-groups 套用側邊欄分組。'), flush=True)
             return 0
 
-        p = plan_now(root, args.state, args.relink)
+        def phone_links(p):   # the phone's messages may go to another conversation now
+            projects, cur = args.projects or (PROJECTS if real else None), current_account(root)
+            if (args.relink or args.join or p['home']) and projects and cur in p['homes']:
+                try:
+                    add_links(plan_links(projects, p, cur))
+                except (FormatError, OSError) as e:
+                    print(t(f'  ⚠️ Remote Control links left alone: {e}', f'  ⚠️ Remote Control 連結沒有動：{e}'), flush=True)
+
+        p = plan_now(root, args.state, args.relink, args.join)
         report(p)
         if args.dry_run:
             print(t('(Preview only; no files were written)', '（預覽模式，沒有寫入任何檔）'))
             return 0
         if not p['writes'] and not p['removes']:
             save_state(args.state, p['state'])   # still update the group template
+            phone_links(p)   # an interrupted run may have left this step out
             print(t('All accounts are already in sync; nothing to do.', '所有帳號已經一致，不用動。'))
             return 0
         if not args.yes and not confirm(t('Sync now?', '確定要同步？')
@@ -1908,10 +2018,11 @@ def main(argv=None):
             closed = True
             if not do_quit():
                 return 3
-            p = plan_now(root, args.state, args.relink)   # the app may have written files while quitting: plan again
+            p = plan_now(root, args.state, args.relink, args.join)   # the app may have written files while quitting: plan again
             print(t('— App closed; results after rescanning —', '— app 已關閉，重新掃描後的結果 —'))
             report(p)
         bid = apply(root, args.state, p['writes'], p['removes'], p['state'])
+        phone_links(p)
         print(t(f'Done. Backup id {bid} (to undo, run: cdswap restore {bid})', f'完成。備份編號 {bid}（要退回就跑：cdswap restore {bid}）'))
         return 0
     except Damaged as e:
