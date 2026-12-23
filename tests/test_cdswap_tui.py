@@ -37,7 +37,9 @@ def fixture():
         json.dump({'ownerAccountId': A}, f)   # the app is currently signed in to A
     with open(os.path.join(app_dir, 'config.json'), 'w', encoding='utf-8') as f:
         json.dump({'oauth:tokenCacheV2': 'tc2-A', 'lastKnownAccountUuid': A}, f, indent='\t')
-    with open(os.path.join(app_dir, 'Cookies'), 'w', encoding='utf-8') as f:
+    cookies = os.path.join(app_dir, T.cdswap.LOGIN_FILES[1])   # in a subfolder on Windows
+    os.makedirs(os.path.dirname(cookies), exist_ok=True)
+    with open(cookies, 'w', encoding='utf-8') as f:
         f.write('cookie-A')
     return root, os.path.join(os.path.dirname(app_dir), 'state')
 
