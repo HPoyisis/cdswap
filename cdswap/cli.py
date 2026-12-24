@@ -14,11 +14,11 @@ Files are changed only while the app is closed, and every file overwritten or de
 files only ever get one Remote Control line appended (see plan_links).
 """
 import argparse
+import collections
 import contextlib
 import functools
 import hashlib
 import json
-import mmap
 import os
 import pathlib
 import re
@@ -119,6 +119,7 @@ def importable_cli():
 CONFIG = 'claude_desktop_config.json'   # one level above root
 PROJECTS = os.path.expanduser('~/.claude/projects')   # conversation files, shared by every account and the terminal
 LINK_TAIL = 4 * 1024 * 1024
+LINK_MAX = 64 * 1024   # a Remote Control line is about 300 bytes
 UUID = re.compile(r'^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$')
 # Each account's own claude.ai connector settings: keep the target account's values when overwriting an existing copy
 ACCOUNT_LOCAL = ('remoteMcpServersConfig', 'enabledMcpTools')
@@ -1174,44 +1175,50 @@ def open_conversations(projects, wait=10):
         time.sleep(0.5)
 
 
-def link_lines(projects, want, find={}):
-    """(file, conversation, its Remote Control lines) for these conversations. find = {conversation: cloud sessions whose line must not be missed}."""
-    head = b'{"type":"bridge-session",'
+def link_blocks(f):
+    """The Remote Control lines of a conversation file, one LINK_TAIL block at a time, from its end to its start."""
+    head, end, rest = b'{"type":"bridge-session",', f.seek(0, 2), b''
+    while end > 0:
+        start = max(0, end - LINK_TAIL)
+        f.seek(start)
+        data = f.read(end - start) + rest
+        cut = data.find(b'\n') + 1 if start else 0   # the first line may start in the block before
+        if start and not cut:   # inside a very long line, so not one of ours
+            rest = data[:LINK_MAX]
+        else:
+            rest = data[:cut][:LINK_MAX]
+            yield [head + x.split(b'\n', 1)[0] for x in (b'\n' + data[cut:]).split(b'\n' + head)[1:]]
+        end = start
+
+
+def link_lines(projects, want, find={}, own={}):
+    """(file, conversation, its Remote Control lines) for these conversations, from the last 4 MB, or from further back when they don't have
+    what is needed. find = {conversation: cloud sessions whose line must not be missed}, own = {conversation: cloud sessions, any of them will do}."""
     for folder in ls(projects):
         for name in ls(os.path.join(projects, folder)):
             cli, ext = os.path.splitext(name)
             if ext != '.jsonl' or cli not in want:
                 continue
-            path, recs = os.path.join(projects, folder, name), []
-
-            def take(line, front=False):
-                try:
-                    r = json.loads(line)
-                    if r['sessionId'] != cli:   # a fork's file can start with its parent's lines
-                        return False
-                    bare(r['bridgeSessionId'])
-                except ValueError:   # cut off by a crash
-                    return False
-                except (KeyError, TypeError, AttributeError) as e:
-                    raise FormatError(f'{path}: {e!r}')
-                recs.insert(0 if front else len(recs), r)
-                return True
+            path, recs, seen = os.path.join(projects, folder, name), [], set()
             try:
-                with open(path, 'rb') as f:   # ponytail: last 4 MB only (files reach 350 MB); Claude Code repeats the line, seen at most 2.9 MB from the end
-                    f.seek(max(0, f.seek(0, 2) - LINK_TAIL))
-                    for x in (b'\n' + f.read()).split(b'\n' + head)[1:]:
-                        take(head + x.split(b'\n', 1)[0])
-                    for x in sorted(find.get(cli, ())) if f.tell() > LINK_TAIL else ():
-                        if any(bare(r['bridgeSessionId']) == x for r in recs):
-                            continue
-                        with mmap.mmap(f.fileno(), 0, access=mmap.ACCESS_READ) as m:   # other accounts wrote more than that since
-                            at = m.rfind(x.encode())
-                            while at >= 0:
-                                start, end = m.rfind(b'\n', 0, at) + 1, m.find(b'\n', at)
-                                if m[start:start + len(head)] == head and take(m[start:end if end >= 0 else len(m)], True):
-                                    break
-                                at = m.rfind(x.encode(), 0, start)
-            except (OSError, OverflowError):   # e.g. a link to a drive that isn't connected; a file too big for a 32-bit Python: go by what was read
+                with open(path, 'rb') as f:   # files reach 350 MB; Claude Code repeats the line, seen at most 2.9 MB from the end
+                    for n, lines in enumerate(link_blocks(f)):
+                        good = []
+                        for line in lines:
+                            try:
+                                r = json.loads(line)
+                                if r['sessionId'] == cli:   # a fork's file can start with its parent's lines
+                                    seen.add(bare(r['bridgeSessionId']))
+                                    good.append(r)
+                            except ValueError:   # cut off by a crash
+                                pass
+                            except (KeyError, TypeError, AttributeError) as e:
+                                if not n:   # further back it may be from an old version
+                                    raise FormatError(f'{path}: {e!r}')
+                        recs = good + recs
+                        if seen.issuperset(find.get(cli, ())) and (not own.get(cli) or seen & own[cli]):
+                            break   # else other accounts wrote more than that since
+            except OSError:   # e.g. a link to a drive that isn't connected
                 pass
             if recs or cli in find:
                 yield path, cli, recs
@@ -1224,10 +1231,10 @@ def plan_links(projects, p, target):
     that line belongs to another account, the first try after a switch fails ("Previous session is unavailable"). A later line
     wins, so repeat the target account's own latest line, or add an empty one ("start a new one") if the file has none.
     The owner in a line can be wrong (Claude Code carries it over from an earlier line), so go by each account's own list of IDs.
-    An ID that was cleared once (old_links) is never used again, whatever its label says: plan() gave it back only to keep the
-    app's list short, and the copy may be archived by now. The exception is a session that gets messages from the phone: the app
-    itself says which cloud session it wants there, and the line also says how far that one was read (lastSequenceNum). Take the
-    highest number from every conversation that got its messages before, or old messages may be delivered once more.
+    An ID that was cleared once (old_links) was in every account's list, so its label proves nothing: it counts only for the session
+    that plan() gave it back to, and only if its start shows that it is this account's. For a session that gets messages from the
+    phone, the app itself says which cloud session it wants, and the line also says how far that one was read (lastSequenceNum). Take
+    the highest number from every conversation that got its messages before, or old messages may be delivered once more.
     """
     try:
         old = {bare(x) for v in (p['state'].get('old_links') or {}).values() for x in v}
@@ -1247,8 +1254,14 @@ def plan_links(projects, p, target):
         raise FormatError(f'bridgeSessionIds / cliSessionId: {e!r}')
     own = {i for i in ids[target] - old if owner.get(i[:6], target) == target}
     known = set().union(old, *ids.values())
+    has = {}   # {conversation: this account's cloud sessions that its sessions list}
+    for d in p['final'][target].values():
+        has.setdefault(d.get('cliSessionId'), set()).update(x for x in map(bare, d.get('bridgeSessionIds') or [])
+                                                            if x in own or x in old and owner.get(x[:6]) == target)
+    shared = {x for x, n in collections.Counter(x for xs in has.values() for x in xs).items() if n > 1}   # e.g. by a fork
+    has = {cli: xs - shared for cli, xs in has.items()}
     busy = open_conversations(projects)   # first: it waits for the app's own processes, which may still write their line
-    files, best = list(link_lines(projects, want | find.keys(), find)), {}
+    files, best = list(link_lines(projects, want | find.keys(), find, has)), {}
     for _, _, recs in files:
         for r in recs:
             x, n = bare(r['bridgeSessionId']), r.get('lastSequenceNum')
@@ -1261,7 +1274,7 @@ def plan_links(projects, p, target):
         last = bare(recs[-1]['bridgeSessionId']) if recs else ''
         if recs and recs[-1].get('ownerAccountUuid') == target and last not in known and owner.get(last[:6], target) == target:
             continue   # labelled as this account's and in nobody's list, e.g. made in a terminal: believe the label
-        mine = best.get(phone.get(cli)) or next((r for r in reversed(recs) if bare(r['bridgeSessionId']) in own
+        mine = best.get(phone.get(cli)) or next((r for r in reversed(recs) if bare(r['bridgeSessionId']) in own | has[cli]
                                                  and used.get(bare(r['bridgeSessionId']), cli) == cli), None)
         if mine:
             new = {**mine, 'sessionId': cli, 'ownerAccountUuid': target, 'ownerOrganizationUuid': os.path.basename(p['homes'][target])}

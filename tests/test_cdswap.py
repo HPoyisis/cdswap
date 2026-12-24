@@ -677,7 +677,7 @@ def main():
     cas.LINK_TAIL = saved_tail
     G = fake_plan({'back': ['session_a']}, old=['session_a'])
     back = talk('back', link('back', 'cse_a', A), link('back', 'cse_b', B))
-    assert cas.plan_links(proj, G, uid(A)) == [(back, link('back', '').encode())], 'a link that plan() gave back may point to an archived copy: start a new one'
+    assert cas.plan_links(proj, G, uid(A)) == [(back, link('back', '').encode())], 'an ID that every account listed once, and nothing shows whose it is: start a new one'
     assert [x for _, x in cas.plan_links(proj, fake_plan({'back': ['session_a']}), uid(A))] == [link('back', 'cse_a', A).encode()], "the app's own link is repeated"
     talk('back', link('back', 'cse_a', A))
     assert cas.plan_links(proj, G, uid(A)) == [(back, link('back', '').encode())], 'also when the last one to use it was this account'
@@ -686,6 +686,50 @@ def main():
     talk('back', link('back', 'cse_01BBBB9', A))   # B's by its start, in nobody's list, and labelled as A's
     for own, old, want in (({'01BBBB': B}, [], 1), ({'01BBBB': A}, [], 0), ({'01AAAA': A}, [], 0), ({}, ['session_01BBBB9'], 1)):
         assert len(cas.plan_links(proj, fake_plan({'back': []}, old=old, owner=own), uid(A))) == want, (own, old)
+    # an ID that plan() gave back is used again in its own session, so that the cloud session and its name stay
+    talk('back', link('back', 'cse_01AAAA1', A), link('back', 'cse_01AAAA2', B, lastSequenceNum=9), link('back', 'cse_01BBBB9', B))
+    was = ['session_01AAAA1', 'session_01AAAA2']
+    G = fake_plan({'back': was, 'two': []}, {'back': ['session_01BBBB9']}, old=was, owner={'01AAAA': A, '01BBBB': B})
+    assert cas.plan_links(proj, G, uid(A)) == [(back, link('back', 'cse_01AAAA2', A, lastSequenceNum=9).encode())]
+    assert cas.plan_links(proj, fake_plan({'back': was}, old=was, owner={'01AAAA': B}), uid(A)) == [(back, link('back', '').encode())], "another account's"
+    assert cas.plan_links(proj, fake_plan({'back': []}, old=was, owner={'01AAAA': A}), uid(A)) == [(back, link('back', '').encode())], 'not given back to this session'
+    assert cas.plan_links(proj, fake_plan({'back': was, 'two': was}, old=was, owner={'01AAAA': A}), uid(A)) == [(back, link('back', '').encode())], 'two sessions list it'
+    talk('back', link('back', 'cse_01AAAA2', A))
+    assert cas.plan_links(proj, G, uid(A)) == [], 'it is still the last one'
+    talk('back', link('back', 'cse_a', A), link('back', 'cse_b', B))
+    assert cas.plan_links(proj, fake_plan({'back': ['session_a'], 'two': ['session_a']}), uid(A)) == [(back, link('back', 'cse_a', A).encode())], 'one that was never cleared counts wherever it is listed'
+    # other accounts wrote more than one block since: look further back, whatever falls on the border of two blocks
+    wide = '{"x":"' + 'y' * 1500 + '"}'
+    N = fake_plan({'back': ['session_a1', 'session_a2'], 'none': []}, {'back': ['session_b']})
+    for size in (*range(40, 420, 7), 1000, 1700, 5000):
+        cas.LINK_TAIL = size
+        try:
+            for lines, want in (((link('back', 'cse_a1', A), link('back', 'cse_a2', A, lastSequenceNum=5), wide, link('back', 'cse_b', B)), link('back', 'cse_a2', A, lastSequenceNum=5)),
+                                ((link('back', 'cse_a2', A), '{"type":"user"}', link('back', 'cse_b', B), wide, wide), link('back', 'cse_a2', A)),
+                                ((link('back', 'cse_b', B), wide, link('back', 'cse_a2', A), wide), None),
+                                ((link('parent', 'cse_a2', A), link('back', 'cse_b', B), wide), link('back', '')),
+                                (('{"type":"bridge-session","sessionId":"back"}', link('back', 'cse_a2', A), wide * 5, link('back', 'cse_b', B)), link('back', 'cse_a2', A))):
+                talk('back', *lines)
+                assert [x for f, x in cas.plan_links(proj, N, uid(A)) if f == back] == ([want.encode()] if want else []), (size, want)
+            talk('back', '{"type":"bridge-session","sessionId":"back"}', wide * 5, link('back', 'cse_b', B))   # an odd line of an old version, far from the end
+            assert [x for f, x in cas.plan_links(proj, N, uid(A)) if f == back] == [link('back', '').encode()], size
+        finally:
+            cas.LINK_TAIL = saved_tail
+    big, reads = talk('back', *[wide] * 200, link('back', 'cse_a2', A), link('back', 'cse_b', B)), []
+
+    class Counted(io.FileIO):
+        def read(self, n=-1):
+            reads.append(n)
+            return super().read(n)
+    cas.open, cas.LINK_TAIL = lambda p, m='r', **kw: Counted(p) if m == 'rb' and p == back else open(p, m, **kw), 2000
+    try:
+        assert [x for f, x in cas.plan_links(proj, N, uid(A)) if f == back] == [link('back', 'cse_a2', A).encode()] and reads == [2000], reads
+        talk('back', *[wide] * 200, link('back', 'cse_b', B))
+        reads.clear()
+        assert len(cas.plan_links(proj, fake_plan({'back': []}), uid(A))) == 1 and reads == [2000], 'nothing to look for: only the end is read'
+    finally:
+        del cas.open
+        cas.LINK_TAIL = saved_tail
     talk('back', link('back', 'cse_01BBBB9', B))   # in A's list by mistake: B's by its start
     assert cas.plan_links(proj, fake_plan({'back': ['session_01BBBB9']}, owner={'01BBBB': B}), uid(A)) == [(back, link('back', '').encode())]
     os.remove(back)
@@ -1900,8 +1944,8 @@ def main():
     cas.add_links(cas.plan_links(proj, p, uid(A)))
     assert lines_of(proj, '11111111')[-1] == ('cse_01AAAAp1', 9, uid(A)[:8], '11111111') and lines_of(proj, '55555555')[-1][0] == '', lines_of(proj, '11111111')
     cas.add_links(cas.plan_links(proj, cas.plan_now(r, sd), uid(B)))
-    p['final'][uid(A)][first]['remoteControlSpawn']['detachedAt'] = 5   # the app sends it nothing any more
-    assert cas.plan_links(proj, p, uid(A)) == []
+    p['final'][uid(A)][first]['remoteControlSpawn']['detachedAt'] = 5   # the app sends it nothing any more: an ordinary session, which keeps its cloud session
+    assert [(os.path.basename(f), json.loads(j)['bridgeSessionId'], json.loads(j)['lastSequenceNum']) for f, j in cas.plan_links(proj, p, uid(A))] == [('11111111.jsonl', 'cse_01AAAAp1', 9)]
 
     # the session that let go is archived, or the shared one deleted: how far the phone was read is still found in their files
     r, sd, of = many('join-far')
@@ -1956,15 +2000,19 @@ def main():
     # the first lines may be a parent conversation's, an odd one stops only this step, and one without a number still counts
     write(ln('cse_01AAAAx', 5, A), ln('cse_01AAAAx', 90, A).replace('11111111', 'parent'), 'x' * cas.LINK_TAIL + '\n', ln('cse_01BBBBq', 2, B))
     assert [json.loads(x)['lastSequenceNum'] for _, x in cas.plan_links(proj, fake_plan({'11111111': mark}), uid(A))] == [5]
-    real_mmap = cas.mmap.mmap
-    for broken in (OverflowError, PermissionError):
-        def no_mmap(*a, **kw):
-            raise broken('too big')
-        cas.mmap.mmap = no_mmap
-        try:
-            assert back_to() == [''], 'then only the end of the file counts'
-        finally:
-            cas.mmap.mmap = real_mmap
+
+    class Broken(io.FileIO):   # e.g. a drive that is disconnected meanwhile
+        def read(self, n=-1):
+            if self.tell() + n < os.path.getsize(self.name):
+                raise OSError('no drive')
+            return super().read(n)
+    cas.open = lambda p, m='r', **kw: Broken(p) if m == 'rb' and str(p).endswith('.jsonl') else open(p, m, **kw)
+    try:
+        assert back_to() == [''], 'then only the end of the file counts'
+    finally:
+        del cas.open
+    assert back_to() == ['cse_01AAAAx']
+
     # the shared conversation has no line at all yet: it still learns how far the phone was read
     r, sd, of = many('join-nolines')
     proj = os.path.join(tmp, 'join-nolines', 'projects')

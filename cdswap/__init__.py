@@ -1,2 +1,2 @@
 """cdswap: share Claude Desktop Code sessions across accounts and switch the signed-in account."""
-__version__ = '0.1.8'
+__version__ = '0.1.9'
