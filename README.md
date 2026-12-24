@@ -50,6 +50,7 @@ cdswap install-command          # now and after every upgrade: installs /cdswap-
 
 - claude-swap is installed inside cdswap's environment, but uv only links the main package's commands onto your PATH; `--with-executables-from claude-swap` links `cswap` too. Upgrades keep it.
 - Already installed cdswap without the flag? Run the same line again.
+- Upgrade: close every cdswap window first, then run `uv tool upgrade cdswap` and `cdswap install-command`. On Windows, uv can't replace files that are in use: an upgrade with cdswap open fails halfway, and cdswap no longer starts (`No module named 'cdswap'`). To repair it, close the window and run `uv tool upgrade --reinstall cdswap`.
 - Already have cswap as its own tool (`uv tool install claude-swap`)? Leave the flag out: uv refuses to replace an existing `cswap` command.
 - pipx: `pipx install cdswap`, plus `pipx install claude-swap` for the `cswap` command.
 

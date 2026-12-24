@@ -715,6 +715,23 @@ def main():
             assert [x for f, x in cas.plan_links(proj, N, uid(A)) if f == back] == [link('back', '').encode()], size
         finally:
             cas.LINK_TAIL = saved_tail
+    for more in (-1, 0, 1):   # a line that starts right where the last block does is read too, also when nothing is looked for
+        line = link('back', 'cse_b', B)
+        talk('back', 'z' * 99, line, 'z' * (2000 + more - len(line) - 2))
+        cas.LINK_TAIL = 2000
+        try:
+            assert len(cas.plan_links(proj, fake_plan({'back': []}), uid(A))) == (more < 1), more
+        finally:
+            cas.LINK_TAIL = saved_tail
+    text = '\n'.join((link('back', 'cse_1', A), wide, link('back', 'cse_2', B), '{"a":' + link('back', 'cse_no', B) + '}', '', link('back', 'cse_3', A)))
+    for end in ('\n', ''):   # every block size gives every line once, also when the last one is not finished
+        for size in range(1, 2400):
+            cas.LINK_TAIL = size
+            try:
+                got = [x for block in reversed(list(cas.link_blocks(io.BytesIO((text + end).encode())))) for x in block]
+            finally:
+                cas.LINK_TAIL = saved_tail
+            assert [json.loads(x)['bridgeSessionId'] for x in got] == ['cse_1', 'cse_2', 'cse_3'], (size, end, got)
     big, reads = talk('back', *[wide] * 200, link('back', 'cse_a2', A), link('back', 'cse_b', B)), []
 
     class Counted(io.FileIO):
@@ -723,10 +740,10 @@ def main():
             return super().read(n)
     cas.open, cas.LINK_TAIL = lambda p, m='r', **kw: Counted(p) if m == 'rb' and p == back else open(p, m, **kw), 2000
     try:
-        assert [x for f, x in cas.plan_links(proj, N, uid(A)) if f == back] == [link('back', 'cse_a2', A).encode()] and reads == [2000], reads
+        assert [x for f, x in cas.plan_links(proj, N, uid(A)) if f == back] == [link('back', 'cse_a2', A).encode()] and reads == [2001], reads
         talk('back', *[wide] * 200, link('back', 'cse_b', B))
         reads.clear()
-        assert len(cas.plan_links(proj, fake_plan({'back': []}), uid(A))) == 1 and reads == [2000], 'nothing to look for: only the end is read'
+        assert len(cas.plan_links(proj, fake_plan({'back': []}), uid(A))) == 1 and reads == [2001], 'nothing to look for: only the end is read'
     finally:
         del cas.open
         cas.LINK_TAIL = saved_tail
@@ -950,6 +967,51 @@ def main():
     assert snap(app) == before, 'after restore everything must be byte-identical to before the sync'
     assert run(root, state, 'restore')[0] == 0
     assert snap(app) == after, 'a restore can itself be undone'
+    # power loss: every file of a backup is on the disk before the backup counts
+    real_fsync, real_rename, synced, kept = os.fsync, os.rename, {}, []
+
+    def fsync(fd):
+        real_fsync(fd)
+        synced[os.fstat(fd).st_ino] = os.fstat(fd).st_size
+
+    def checked(src, dst):
+        if src.endswith('.partial'):
+            for x in [os.path.join(d, n) for d, _, fs in os.walk(src) for n in fs]:
+                assert synced.get(os.stat(x).st_ino) == os.path.getsize(x), f'{x} is not on the disk yet'
+                kept.append(x)
+        return real_rename(src, dst)
+    os.fsync, os.rename = fsync, checked
+    try:
+        assert run(root, state, 'restore')[0] == 0 and snap(app) == before and len(kept) > 4, kept
+    finally:
+        os.fsync, os.rename = real_fsync, real_rename
+    # a backup that a power loss damaged is not used, and the message names it; another one still works
+    bid = cas.backups(state)[-1]
+    files = os.path.join(state, 'backups', bid, 'files')
+    hurt = next(os.path.join(d, n) for d, _, fs in os.walk(files) for n in fs if n == 'scheduled-tasks.json')
+    with open(hurt, 'rb') as f:
+        good = f.read()
+    for data in (bytes(len(good)), b'', good[:-9]):
+        with open(hurt, 'wb') as f:
+            f.write(data)
+        try:
+            run(root, state, 'restore')
+            raise AssertionError('a damaged backup must not be used')
+        except SystemExit as e:
+            assert bid in str(e) and os.path.relpath(hurt, files) in str(e) and snap(app) == before and cas.backups(state)[-1] == bid, e
+    assert run(root, state, 'restore', cas.backups(state)[-2])[0] == 0
+    with open(hurt, 'wb') as f:
+        f.write(good)
+    odd = os.path.join(os.path.dirname(hurt), 'deleted_x')   # only the app knows what may be in a deletion marker
+    open(odd, 'wb').close()
+    with open(os.path.join(state, 'backups', bid, 'manifest.json'), encoding='utf-8') as f:
+        man = json.load(f)
+    man['saved'].append(os.path.relpath(odd, files))
+    with open(os.path.join(state, 'backups', bid, 'manifest.json'), 'w', encoding='utf-8') as f:
+        json.dump(man, f)
+    assert run(root, state, 'restore', bid)[0] == 0
+    os.remove(os.path.join(app, os.path.relpath(odd, files)))
+    assert snap(app) == after
 
     # ── same Team org: two accounts share one org UUID (each still has its own <account>/<org> folder) ──
     F1, F2 = 'f1f1f1f1', 'f2f2f2f2'
@@ -1802,6 +1864,101 @@ def main():
         os.remove(path(r, x, J['11111111']))
     put(r, A, 'deleted_' + uid('11111111'), later())
     assert run(r, sd)[0] == 0 and heard(r) == [[], [first], alone[2], alone[2]] and set(cas.load_state(sd)['joined']) == {'01BBBBj', '01DDDDj'}, heard(r)
+
+    # joined, and then an even older one gets the same name: every phone still finds its way back
+    def twice(name, *titles):
+        """The phones of B, C and D share the second session; then the first one gets the same name."""
+        r, sd, of = many('join-twice-' + name, titles=titles or ('other', 'work', 'work', 'work'))
+        assert run(r, sd)[0] == 0 and heard(r) == [[first]] + [alone[1]] * 3
+        give_title(r, '11111111', 'work')
+        assert run(r, sd)[0] == 0 and heard(r) == [[first]] * 4 and not cas.plan_now(r, sd)['writes']
+        return r, sd
+
+    def give_title(r, k, new, **kw):
+        put(r, A, J[k], {**get(r, A, J[k]), 'title': new, 'lastActivityAt': later(), **kw})
+
+    def then(r, sd, want):
+        rc, out = run(r, sd)
+        assert rc == 0 and heard(r) == want and '--relink' not in out, (heard(r), out)
+        for again in (False, True):
+            p = cas.plan_now(r, sd, again)
+            assert not p['writes'] and not p['notes'], p['notes']
+            assert all(j['from'] in j['homes'] and j['to'] not in j['homes'] for j in p['state']['joined'].values()), p['state']['joined']
+    r, sd = twice('own')
+    give_title(r, '33333333', 'mine')
+    then(r, sd, [[first], [first], alone[2], [first]])
+    r, sd = twice('middle')   # the others still have the same name as the oldest one
+    give_title(r, '22222222', 'mine')
+    then(r, sd, [[first], alone[1], [first], [first]])
+    give_title(r, '44444444', 'mine too')
+    then(r, sd, [[first], alone[1], [first], alone[3]])
+    r, sd = twice('group')   # the ones that belong together get a new name together
+    for k in ('22222222', '33333333', '44444444'):
+        give_title(r, k, 'mine')
+    then(r, sd, [[first]] + [alone[1]] * 3)
+    give_title(r, '33333333', 'not mine')
+    then(r, sd, [[first], alone[1], alone[2], alone[1]])
+    r, sd = twice('gone')   # C's own session is archived, D's is deleted: they go where they were before
+    give_title(r, '33333333', 'work', isArchived=True)
+    os.remove(path(r, A, J['44444444']))
+    put(r, A, 'deleted_' + uid('44444444'), later())
+    then(r, sd, [[first]] * 4)
+    give_title(r, '22222222', 'mine')
+    then(r, sd, [[first]] + [alone[1]] * 3)
+    give_title(r, '33333333', 'mine, but not that one')   # and C's own one is still known
+    then(r, sd, [[first], alone[1], alone[2], alone[1]])
+    r, sd = twice('shared-gone')   # the oldest one is deleted: the rest is as it was before it came
+    delete_first(r, A)
+    then(r, sd, [[]] + [alone[1]] * 3)
+    give_title(r, '33333333', 'mine')
+    then(r, sd, [[], alone[1], alone[2], alone[1]])
+    r, sd, of = many('join-twice-renamed', titles=('other', 'work', 'work', 'work'))   # the shared one was given a new name before: the others go along with it
+    assert run(r, sd)[0] == 0
+    for k, new, want in (('22222222', 'new', [[first]] + [alone[1]] * 3), ('11111111', 'new', [[first]] * 4), ('22222222', 'mine', [[first]] + [alone[1]] * 3)):
+        give_title(r, k, new)
+        then(r, sd, want)
+    r, sd, of = many('join-twice-left', titles=('other', 'work', 'work', 'work'))   # the same, but then C's own one gets another name
+    assert run(r, sd)[0] == 0
+    for k, new, want in (('22222222', 'new', [[first]] + [alone[1]] * 3), ('11111111', 'new', [[first]] * 4), ('33333333', 'mine', [[first], [first], alone[2], [first]])):
+        give_title(r, k, new)
+        then(r, sd, want)
+    r, sd, of = many('join-twice-middle-gone', titles=('other', 'work', 'work', 'work'))   # the one between is deleted: nobody got another name, so nothing moves
+    assert run(r, sd)[0] == 0
+    for k in ('22222222', '11111111'):
+        give_title(r, k, 'new')
+        assert run(r, sd)[0] == 0
+    os.remove(path(r, A, J['22222222']))
+    put(r, A, 'deleted_' + uid('22222222'), later())
+    then(r, sd, [[first]] * 4)
+    r, sd, of = many('join-thrice', titles=('a', 'b', 'work', 'work'))
+    assert run(r, sd)[0] == 0
+    for k, new, want in (('22222222', 'work', [[first]] + [alone[1]] * 3), ('11111111', 'work', [[first]] * 4), ('44444444', 'mine', [[first]] * 3 + [alone[3]])):
+        give_title(r, k, new)
+        then(r, sd, want)
+    r, sd = twice('old-state')   # 0.1.8 and 0.1.9 kept only the last one
+    st = cas.load_state(sd)
+    cas.save_state(sd, {**st, 'joined': {x: {k: v for k, v in j.items() if k != 'homes'} for x, j in st['joined'].items()}})
+    assert not cas.plan_now(r, sd)['writes'] and all(j['from'] == S['22222222'] for j in cas.load_state(sd)['joined'].values())
+    give_title(r, '22222222', 'mine')
+    then(r, sd, [[first]] + [alone[1]] * 3)
+    r, sd, of = many('join-old-state', titles=('other', 'work', 'work', 'work'))   # updated between the two joins
+    assert run(r, sd)[0] == 0
+    st = cas.load_state(sd)
+    cas.save_state(sd, {**st, 'joined': {x: {k: v for k, v in j.items() if k != 'homes'} for x, j in st['joined'].items()}})
+    for k, new, want in (('11111111', 'work', [[first]] * 4), ('33333333', 'mine', [[first], [first], alone[2], [first]])):
+        give_title(r, k, new)
+        then(r, sd, want)
+    # a new name that an older session has too: joined with that one in the same run, unless the account has something of its own there
+    r, sd, of = many('join-next', titles=('other', 'work', 'work', 'work'))
+    assert run(r, sd)[0] == 0
+    give_title(r, '33333333', 'other')
+    then(r, sd, [[first], alone[1], [first], alone[1]])
+    r, sd, of = many('join-next-taken', titles=('other', 'work', 'work', 'work'))
+    assert run(r, sd)[0] == 0
+    put(r, C, J['11111111'], {**get(r, C, J['11111111']), 'bridgeSessionIds': ['session_01CCCCh']})
+    give_title(r, '33333333', 'other')
+    for _ in range(2):
+        assert run(r, sd)[0] == 0 and heard(r) == [[first], alone[1], alone[2], alone[1]] and of(C, '11111111') == {'bridgeSessionIds': ['session_01CCCCh']}
 
     # other names are left alone: what only --relink may move stays
     r, sd, of = phone('join-only', '0.1.6')

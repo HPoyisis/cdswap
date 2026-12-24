@@ -510,11 +510,17 @@ def plan(root, state, relink=False):
     # Sessions that were started from the phone with the same name and folder, in whatever account: they all use the oldest one.
     # Every account keeps its own marker, so the oldest session can get the messages of one cloud session per account.
     joined, eldest, same, rest = dict(state.get('joined') or {}), {}, {}, {}   # joined: {cloud session: who gets its messages, and who did before}
-    gone = {x: j for x, j in joined.items() if j['to'] not in live}   # the shared session was deleted: each phone goes back to the one it had
     past, apart = state.get('sessions') or {}, set()   # apart: {cloud session whose session got another name}
 
     def title(sid, then=False):
         return str((past.get(sid, {}) if then else merge(sid, copies_of(sid))[1]).get('title') or '').strip()
+    for x, j in joined.items():   # joined more than once: the first one that just got another name, or that is still the same as the shared one
+        before = [s for s in j.get('homes', []) if s in live]
+        if before and len(j['homes']) > 1:
+            to = min(before, key=lambda s: title(s) == title(s, True) and (title(s, True) != title(j['to'], True) or bool(merge(s, copies_of(s))[1].get('isArchived'))))
+            if to != j['from']:
+                joined[x] = {**j, 'from': to, 'name': title(to, True)}
+    gone = {x: j for x, j in joined.items() if j['to'] not in live}   # the shared session was deleted: each phone goes back to the one it had
     for x, j in joined.items():   # one of them got another name since the last sync, so they are not the same: its phone goes back to it
         if j['to'] in live and j['from'] in live:
             joined[x] = {'name': title(j['from']), **j}
@@ -523,7 +529,7 @@ def plan(root, state, relink=False):
                 apart.add(x)
             else:
                 joined[x]['name'] = title(j['from'])
-    lost = {(owner.get(x[:6]), j['from']): j['marker'] for x, j in gone.items() if not holds.get(owner.get(x[:6]), {}).get(x)}
+    lost = {(owner.get(x[:6]), j['from']): j['marker'] for x, j in gone.items() if x in apart or not holds.get(owner.get(x[:6]), {}).get(x)}
     for sid in sorted(live, key=lambda s: (born(s), s)):
         marks = {a: m for a in accts for m in [remote(a, sid).get(SPAWN) or lost.get((a, sid))] if spawn_id(m)}
         m = next(iter(marks.values()), old_spawns.get(sid))
@@ -538,19 +544,24 @@ def plan(root, state, relink=False):
             has = spawn_id(remote(a, to).get(SPAWN) or lost.get((a, to))) or same.get((a, to), {}).get('x', '')
             if not has and owner.get(spawn_id(old_spawns.get(to))[:6]) == a:   # its own one, which it doesn't have back yet
                 has = spawn_id(old_spawns[to])
-            if has in ('', x) and owner.get(x[:6]) == a:
+            taken = x in apart and any(bare(i) not in map(bare, old_links.get(to, [])) for i in link_ids(remote(a, to)) or [])   # by a link made there since
+            if has in ('', x) and owner.get(x[:6]) == a and not taken:
                 same[a, to] = {'x': x, 'from': sid, 'marker': {k: v for k, v in m.items() if k != 'detachedAt'}}
             else:
                 rest[x] = to
         x, its = spawn_id(old_spawns.get(sid)), {spawn_id(remote(a, to).get(SPAWN)) for a in accts} | {spawn_id(old_spawns.get(to))}
         if to != sid and x and x not in joined and x in its:   # an interrupted run: the marker moved, but the state wasn't written
             joined[x] = {'to': to, 'from': sid, 'marker': old_spawns[sid]}
-    joined.update({s['x']: {'to': to, 'from': s['from'], 'marker': s['marker'], 'name': title(s['from'])} for (_, to), s in same.items()})
+    for (_, to), s in same.items():
+        j = joined.get(s['x'], {})
+        been = (j.get('homes') or [j['from']]) + [j['to']] if j else []   # joined again, to an older one: remember the way back to each
+        joined[s['x']] = {'to': to, 'from': s['from'], 'marker': s['marker'], 'name': title(s['from']), 'homes': (been[:been.index(s['from'])] if s['from'] in been else []) + [s['from']]}
     home = {x: j['marker'] for x, j in gone.items()}
     # Which session was a cloud session started in? If several had its marker (the clearing hit a second session too), the oldest one.
     origin, origins, oldest = {}, {}, sorted((old_links.keys() | old_spawns.keys()) & live, key=lambda s: (born(s), s))
     twice = [(min(both, key=lambda s: (born(s), s)), [x]) for a in accts for x, some in holds[a].items() for both in [live & set(some)] if len(both) > 1]   # an interrupted run
-    for sid, xs in [(j['from' if x in apart or j['to'] not in live else 'to'], [x]) for x, j in sorted(joined.items())] + [(s, [spawn_id(old_spawns.get(s))]) for s in oldest] + [(s, map(bare, old_links.get(s, []))) for s in oldest] + twice:
+    again = {s['x'] for s in same.values()}   # got another name, but one that an older session has too
+    for sid, xs in [(j['from' if x in apart - again or j['to'] not in live else 'to'], [x]) for x, j in sorted(joined.items())] + [(s, [spawn_id(old_spawns.get(s))]) for s in oldest] + [(s, map(bare, old_links.get(s, []))) for s in oldest] + twice:
         for x in xs:
             if x and x not in origin:
                 origin[x] = sid
@@ -661,8 +672,13 @@ def plan(root, state, relink=False):
     new_state['sessions'], new_state['old_links'], new_state['old_spawns'] = sess_state, old_links, old_spawns
     new_state['owners'] = {**known, **owner}   # only what is certain: two accounts with one start may be a passing mix-up
     done = {(a, to) for (a, to), s in same.items() if spawn_id(give[a].get(to)) == s['x']}
-    new_state['joined'] = {x: j for x, j in joined.items() if (j['to'] in live or j['to'] in left or j['from'] in split)   # split: --relink has to know the way home
-                           and not (x in gone and holds.get(owner.get(x[:6]), {}).get(x) == [j['from']])}
+    for x in [x for x in gone if holds.get(owner.get(x[:6]), {}).get(x) == [joined[x]['from']]]:   # it is back: only what was joined before that stays
+        j = joined.pop(x)
+        been = j.get('homes') or [j['from']]
+        before = [s for s in been[:been.index(j['from'])] if s in live]
+        if before:
+            joined[x] = {**j, 'to': j['from'], 'from': before[0], 'name': title(before[0]), 'homes': before}
+    new_state['joined'] = {x: j for x, j in joined.items() if j['to'] in live or j['to'] in left or j['from'] in split}   # split: --relink has to know the way home
     phones = {x: list(c) for x, c in (state.get('phones') or {}).items()}   # {cloud session: every conversation that got its messages}, for plan_links()
     for a, A in accts.items():
         for d in [*(remote(a, sid) for sid in A['sessions']), *final[a].values()]:
@@ -1180,13 +1196,12 @@ def link_blocks(f):
     head, end, rest = b'{"type":"bridge-session",', f.seek(0, 2), b''
     while end > 0:
         start = max(0, end - LINK_TAIL)
-        f.seek(start)
-        data = f.read(end - start) + rest
+        more = min(start, 1)   # the byte before the block shows whether a line starts right at its start
+        f.seek(start - more)
+        data = f.read(end - start + more) + rest
         cut = data.find(b'\n') + 1 if start else 0   # the first line may start in the block before
-        if start and not cut:   # inside a very long line, so not one of ours
-            rest = data[:LINK_MAX]
-        else:
-            rest = data[:cut][:LINK_MAX]
+        rest = data[more:cut or None][:LINK_MAX]
+        if cut or not start:   # else no line starts here that ends here too
             yield [head + x.split(b'\n', 1)[0] for x in (b'\n' + data[cut:]).split(b'\n' + head)[1:]]
         end = start
 
@@ -1370,7 +1385,7 @@ def apply(root, state_dir, writes, removes, new_state):
         rel = os.path.relpath(path, base)
         dst = os.path.join(part, 'files', rel)
         os.makedirs(os.path.dirname(dst), exist_ok=True)
-        shutil.copy2(path, dst)
+        copy(path, dst)
         man['saved'].append(rel)
 
     for path, _, _, _ in writes:
@@ -1467,7 +1482,14 @@ def restore_plan(root, state_dir, bid):
         src = os.path.join(bdir, 'files', rel)
         st = os.stat(src)
         with open(src, 'rb') as f:
-            writes.append((os.path.join(base, rel), f.read(), st.st_mode & 0o777, st.st_mtime_ns))
+            body = f.read()
+        try:
+            if rel.endswith('.json'):   # sessions, archive list, routines
+                json.loads(body)
+        except ValueError:   # up to 0.1.9 a power loss could leave zeros in a backup
+            raise SystemExit(t(f'Backup {bid} is damaged ({rel}), so it was not used. No files were written. Another one: cdswap backups, then cdswap restore <backup-id>',
+                               f'備份 {bid} 損壞了（{rel}），所以沒有用它。沒有寫入任何檔。換一個：先跑 cdswap backups，再跑 cdswap restore <備份編號>')) from None
+        writes.append((os.path.join(base, rel), body, st.st_mode & 0o777, st.st_mtime_ns))
     removes = [os.path.join(base, rel) for rel in man['created'] if os.path.exists(os.path.join(base, rel))]
     return bid, writes, removes, {**(man['state'] or {}), 'moved': True}, len(bs) - 1 - bs.index(bid)
 

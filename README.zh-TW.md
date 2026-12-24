@@ -50,6 +50,7 @@ cdswap install-command          # 安裝後跑一次，之後每次升級也要�
 
 - claude-swap 會裝在 cdswap 的環境裡，但 uv 只替主套件建全域指令；加 `--with-executables-from claude-swap` 才會把 `cswap` 也建出來，之後升級會保留。
 - 已經裝過 cdswap、當時沒加這個參數：同一行再跑一次就好。
+- 更新：先關掉所有 cdswap 視窗，再跑 `uv tool upgrade cdswap` 和 `cdswap install-command`。Windows 上 uv 換不掉使用中的檔案，cdswap 開著時更新會做到一半失敗，之後 cdswap 就打不開（`No module named 'cdswap'`）。關掉視窗，再跑 `uv tool upgrade --reinstall cdswap` 就會修好。
 - 已經另外單獨裝過 cswap（`uv tool install claude-swap`）：不要加這個參數，uv 不會覆蓋已存在的 `cswap` 指令，會直接報錯。
 - 用 pipx：`pipx install cdswap`，另外再 `pipx install claude-swap` 取得 `cswap` 指令。
 
