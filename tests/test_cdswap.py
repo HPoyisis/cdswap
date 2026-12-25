@@ -701,18 +701,39 @@ def main():
     talk('old1', link('old1', 'cse_a1', A, lastSequenceNum=3), link('old1', 'cse_a2', A, lastSequenceNum=4))
     talk('old2', link('old2', 'cse_a2', A, lastSequenceNum=5), link('old2', 'cse_a3', A, lastSequenceNum=6), link('old2', 'cse_b', B), link('old2', ''))
     talk('old3', link('old3', 'cse_b', B), link('parent', 'cse_a4', A))   # only B used it; a fork's file starts with its parent's lines
+    talk('old4', link('old4', 'cse_a2', A, lastSequenceNum=2), link('old4', 'cse_a2', A, lastSequenceNum='9'), '{"type":"bridge-session","sessionId":"old4"}', '{"type":"bridge-session","sessionId":"old4","bridgeSessionId":null}')
+    talk('odd', '{"type":"bridge-session","sessionId":"odd","id":1}')
     ids = lambda *n: [f'session_a{i}' for i in n]
-    go = lambda prior, own, other={}, old=(), owner={}, **kw: [json.loads(x) for f, x in cas.plan_links(proj, fake_plan(
-        {'back': {'bridgeSessionIds': own, 'priorCliSessionIds': prior, **kw}, **other}, old=old, owner=owner), uid(A)) if f == back]
+    every = lambda prior, own, other={}, old=(), owner={}, **kw: {os.path.basename(f)[:-6]: json.loads(x) for f, x in cas.plan_links(proj, fake_plan(
+        {'back': {'bridgeSessionIds': own, 'priorCliSessionIds': prior, **kw}, **other}, old=old, owner=owner), uid(A))}
+    go = lambda *a, **kw: [x for f, x in every(*a, **kw).items() if f == 'back']
     for want, got in ((('cse_a3', 6), go(['old1', 'old2', 'old3'], ids(1, 2, 3))), (('cse_a1', 3), go(['no-file', 'old1', 'old2'], ids(1))),
-                      (('cse_a2', 5), go(['old1', 'old2'], ids(1, 2))),   # in both: the newer file knows how far it was read
-                      (('cse_a2', 4), go(['old1', 'old2'], ids(2), {'old2': []})),   # another session uses that file now
+                      (('cse_a2', 5), go(['old1', 'old2'], ids(1, 2))), (('cse_a2', 5), go(['old2', 'old1', 'old4'], ids(1, 2))),   # in several: how far it was read
+                      (('cse_a1', 3), go(['old1', 'old2'], ids(1), {'old2': []})),   # another session uses a file that doesn't have it
                       (('cse_a2', 5), go(['old1', 'old2'], ids(3, 2), **{cas.SPAWN: {'ccrSessionId': 'cse_a2'}})),   # gets the phone's messages
+                      (('cse_a2', 2), go(['old4', 'odd'], ids(2))),   # lines in an unknown format in an older file are skipped
+                      (('cse_a2', 5), go(['old2', None, 7, {}], ids(2))),
+                      (('cse_a2', 5), go(['old2'], ids(2), {'x1': {'cliSessionId': 'back', 'isArchived': True}, 'x2': {'cliSessionId': 'back'}})),   # one conversation, three sessions
                       (('cse_a3', 6), go(['old2'], ids(2, 3), old=ids(2, 3), owner={'a2': A, 'a3': A}))):
         assert got == [json.loads(link('back', want[0], A, lastSequenceNum=want[1]))], (want, got)
     for got in (go(['old1', 'old2', 'old3'], ids(1, 2, 3, 4)),   # the newest one is in no file: an older one would be another cloud session
-                go(['old2'], ids(3), {'two': ids(3)}), go(['old2'], ids(3), old=ids(3)), go(['old3'], ids(1)), go([], ids(1)), go(None, ids(1)), go(['old1'], [])):
+                go(['old2'], ids(3), {'two': {cas.SPAWN: {'ccrSessionId': 'cse_a3'}}}),   # another session gets the phone's messages from it
+                go(['old2'], ids(3), {'two': ids(3)}), go(['old2'], ids(3), old=ids(3)), go(['old3'], ids(1)), go([], ids(1)), go(None, ids(1)), go(['old1'], []),
+                go('old1', ids(1)), go(5, ids(1)), go({'old1': 1}, ids(1))):
         assert got == [], got   # the file ends with an empty line already
+    assert {k: (r['bridgeSessionId'], r['lastSequenceNum']) for k, r in every(['old1', 'old2'], ids(2), {'old2': []}).items()} == {'old2': ('cse_a2', 5)}, 'never one cloud session for two'
+    with open(os.path.join(reg, '4.json'), 'w', encoding='utf-8') as f:   # the older conversation is open in a terminal
+        json.dump({'sessionId': 'old2', 'entrypoint': 'cli', 'pid': os.getpid()}, f)
+    assert go(['old2'], ids(2)) == [] and go(['old1', 'old2'], ids(1)) != []
+    os.remove(os.path.join(reg, '4.json'))
+    for odd in ({'x': 'session_z'}, 'session_z', 'z'):   # a field in an unknown format: the other sessions still get their line
+        assert go(['old2'], ids(2), {'none': {'bridgeSessionIds': odd, 'isArchived': True, cas.SPAWN: {'ccrSessionId': 'cse_q'}}}) != [], odd
+    listed, ls0 = [], cas.ls
+    cas.ls = lambda d: listed.append(d) or ls0(d)
+    try:
+        assert go(['no1', 'no2', 'no3', 'old2'], ids(2), {'old1': {'bridgeSessionIds': ids(1), 'priorCliSessionIds': ['no4', 'no5']}}) and listed.count(proj) <= 2, listed
+    finally:
+        cas.ls = ls0
     talk('old2', link('old2', 'cse_a3', A, lastSequenceNum=6), '{"x":"' + 'y' * 3000 + '"}', link('old2', 'cse_b', B))
     cas.LINK_TAIL = 2000
     try:
@@ -721,6 +742,7 @@ def main():
         cas.LINK_TAIL = saved_tail
     talk('back', link('back', 'cse_a1', A), link('back', 'cse_b', B))
     assert go(['old2'], ids(1, 3))[0]['bridgeSessionId'] == 'cse_a1', 'its own file comes first'
+    assert [r['lastSequenceNum'] for r in go(['old1'], ids(1))] == [3], 'after going back to an earlier conversation: how far a later one had read'
     talk('back')
     assert go(['old2'], ids(3)) == [], 'a new conversation that never used Remote Control'
     talk('back', link('back', 'cse_a', A), link('back', 'cse_b', B))

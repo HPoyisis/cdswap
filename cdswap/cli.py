@@ -1206,9 +1206,10 @@ def link_blocks(f):
         end = start
 
 
-def link_lines(projects, want, find={}, own={}):
+def link_lines(projects, want, find={}, own={}, strict=True):
     """(file, conversation, its Remote Control lines) for these conversations, from the last 4 MB, or from further back when they don't have
-    what is needed. find = {conversation: cloud sessions whose line must not be missed}, own = {conversation: cloud sessions, any of them will do}."""
+    what is needed. find = {conversation: cloud sessions whose line must not be missed}, own = {conversation: cloud sessions, any of them will do}.
+    Not strict: skip a line in an unknown format also near the end."""
     for folder in ls(projects):
         for name in ls(os.path.join(projects, folder)):
             cli, ext = os.path.splitext(name)
@@ -1228,7 +1229,7 @@ def link_lines(projects, want, find={}, own={}):
                             except ValueError:   # cut off by a crash
                                 pass
                             except (KeyError, TypeError, AttributeError) as e:
-                                if not n:   # further back it may be from an old version
+                                if strict and not n:   # further back it may be from an old version
                                     raise FormatError(f'{path}: {e!r}')
                         recs = good + recs
                         if seen.issuperset(find.get(cli, ())) and (not own.get(cli) or seen & own[cli]):
@@ -1246,7 +1247,7 @@ def plan_links(projects, p, target):
     that line belongs to another account, the first try after a switch fails ("Previous session is unavailable"). A later line
     wins, so repeat the target account's own latest line, or add an empty one ("start a new one") if there is none. After /clear a
     session goes on in a new file, so if that one has none, look for the cloud session that the app lists last in the session's
-    older files (priorCliSessionIds, oldest first).
+    older files (priorCliSessionIds), unless one of them has it and is open or used by another session now: that one keeps it.
     The owner in a line can be wrong (Claude Code carries it over from an earlier line), so go by each account's own list of IDs.
     An ID that was cleared once (old_links) was in every account's list, so its label proves nothing: it counts only for the session
     that plan() gave it back to, and only if its start shows that it is this account's. For a session that gets messages from the
@@ -1257,14 +1258,11 @@ def plan_links(projects, p, target):
         old = {bare(x) for v in (p['state'].get('old_links') or {}).values() for x in v}
         ids = {a: {bare(x) for d in f.values() for x in d.get('bridgeSessionIds') or []} for a, f in p['final'].items()}
         want = {d['cliSessionId'] for d in p['final'][target].values() if d.get('cliSessionId') and not d.get('isArchived')}
-        now = {d.get('cliSessionId') for d in p['final'][target].values()}
-        prior = {d.get('cliSessionId'): (bare((d.get('bridgeSessionIds') or [''])[-1]), [c for c in reversed(d.get('priorCliSessionIds') or []) if c not in now])
-                 for d in p['final'][target].values()}
         owner = p['owner']   # {first 6 characters of an ID: the account whose IDs start like that}
         phone = {}   # {conversation: the cloud session whose messages it gets}
         for d in p['final'][target].values():
             x = spawn_id(d.get(SPAWN))
-            if x and 'detachedAt' not in d[SPAWN] and owner.get(x[:6], target) == target and bare((d.get('bridgeSessionIds') or [x])[-1]) == x:
+            if x and 'detachedAt' not in d[SPAWN] and owner.get(x[:6], target) == target and bare((link_ids(d) or [x])[-1]) == x:
                 phone[d.get('cliSessionId')] = x
         used, find = {x: cli for cli, x in phone.items()}, {cli: {x} for cli, x in phone.items()}
         for x, clis in (p['state'].get('phones') or {}).items():
@@ -1287,7 +1285,21 @@ def plan_links(projects, p, target):
             x, n = bare(r['bridgeSessionId']), r.get('lastSequenceNum')
             if x in used and isinstance(n, int) and (x not in best or n >= best[x]['lastSequenceNum']):
                 best[x] = r
+    older = {}   # {conversation: (the cloud session that the app lists last, the session's older conversations)}
+    for d in p['final'][target].values():
+        cli, x, before = d.get('cliSessionId'), bare((link_ids(d) or [''])[-1]), d.get('priorCliSessionIds')
+        if cli in want and x in has[cli] and isinstance(before, list):
+            older[cli] = x, [c for c in before if isinstance(c, str)]
     mine_in = lambda recs, cli, ids: next((r for r in reversed(recs) if bare(r['bridgeSessionId']) in ids and used.get(bare(r['bridgeSessionId']), cli) == cli), None)
+    find, lines = {}, {}   # lines = {older conversation: its lines}
+    for _, cli, recs in files:
+        if cli in older and not mine_in(recs, cli, own | has[cli]):
+            for c in older[cli][1]:
+                find.setdefault(c, set()).add(older[cli][0])
+    for _, c, recs in link_lines(projects, {c for _, before in older.values() for c in before}, find, strict=False):
+        lines.setdefault(c, []).extend(recs)
+    taken = busy | {d.get('cliSessionId') for d in p['final'][target].values()}
+    seen_to = lambda r: r['lastSequenceNum'] if isinstance(r.get('lastSequenceNum'), int) else -1
     out = []
     for path, cli, recs in files:
         if cli not in want or cli in busy:   # an open one gets its line at the next switch
@@ -1295,10 +1307,11 @@ def plan_links(projects, p, target):
         last = bare(recs[-1]['bridgeSessionId']) if recs else ''
         if recs and recs[-1].get('ownerAccountUuid') == target and last not in known and owner.get(last[:6], target) == target:
             continue   # labelled as this account's and in nobody's list, e.g. made in a terminal: believe the label
-        x, before = prior[cli]
-        older = (mine_in(rs, cli, {x}) for c in before if x in has[cli] for _, _, rs in link_lines(projects, {c}, own={c: {x}}))
-        mine = best.get(phone.get(cli)) or mine_in(recs, cli, own | has[cli]) or next(filter(None, older), None)
+        x, before = older.get(cli, ('', ()))
+        past = [(c, r) for c in before for r in lines.get(c, ()) if bare(r['bridgeSessionId']) == x]
+        mine = best.get(phone.get(cli)) or mine_in(recs, cli, own | has[cli]) or not any(c in taken for c, _ in past) and mine_in([r for _, r in past], cli, {x})
         if mine:
+            mine = max([mine, *(r for _, r in past if bare(mine['bridgeSessionId']) == x)], key=seen_to)
             new = {**mine, 'sessionId': cli, 'ownerAccountUuid': target, 'ownerOrganizationUuid': os.path.basename(p['homes'][target])}
             if recs and new == recs[-1]:
                 continue
