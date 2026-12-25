@@ -617,7 +617,7 @@ def main():
     P = fake_plan({'own': ['session_old', 'session_a'], 'cleared': ['session_a0'], 'round': ['session_r'], 'fork': ['session_f'], 'none': [], 'mine': [],
                    'label': ['session_l', 'session_new'], 'newer': ['session_n1'], 'first': [], 'wrong': [], 'empty': [], 'nolink': [], 'arch': {'isArchived': True}, 'term': [], 'torn': [], 'cut': [], 'gone': []}, {'wrong': ['session_w']})
     talk('own', link('own', 'cse_old', A), link('own', 'cse_a', A, lastSequenceNum=7), link('own', 'cse_b', B))
-    talk('cleared', link('cleared', 'cse_b', B))   # after /clear the app still lists the old conversation's ID: it isn't in this file
+    talk('cleared', link('cleared', 'cse_b', B))   # the app lists an ID that is in no file
     talk('round', link('round', 'cse_r', A), link('round', ''))   # to B, which has none, and back again
     talk('fork', link('parent', 'cse_f', A), link('fork', 'cse_b', B))
     talk('none', link('none', 'cse_b', B))
@@ -696,6 +696,33 @@ def main():
     assert cas.plan_links(proj, fake_plan({'back': was, 'two': was}, old=was, owner={'01AAAA': A}), uid(A)) == [(back, link('back', '').encode())], 'two sessions list it'
     talk('back', link('back', 'cse_01AAAA2', A))
     assert cas.plan_links(proj, G, uid(A)) == [], 'it is still the last one'
+    # after /clear a session goes on in a new file; this account's line is still in an older one
+    talk('back', link('back', 'cse_b', B), link('back', ''))
+    talk('old1', link('old1', 'cse_a1', A, lastSequenceNum=3), link('old1', 'cse_a2', A, lastSequenceNum=4))
+    talk('old2', link('old2', 'cse_a2', A, lastSequenceNum=5), link('old2', 'cse_a3', A, lastSequenceNum=6), link('old2', 'cse_b', B), link('old2', ''))
+    talk('old3', link('old3', 'cse_b', B), link('parent', 'cse_a4', A))   # only B used it; a fork's file starts with its parent's lines
+    ids = lambda *n: [f'session_a{i}' for i in n]
+    go = lambda prior, own, other={}, old=(), owner={}, **kw: [json.loads(x) for f, x in cas.plan_links(proj, fake_plan(
+        {'back': {'bridgeSessionIds': own, 'priorCliSessionIds': prior, **kw}, **other}, old=old, owner=owner), uid(A)) if f == back]
+    for want, got in ((('cse_a3', 6), go(['old1', 'old2', 'old3'], ids(1, 2, 3))), (('cse_a1', 3), go(['no-file', 'old1', 'old2'], ids(1))),
+                      (('cse_a2', 5), go(['old1', 'old2'], ids(1, 2))),   # in both: the newer file knows how far it was read
+                      (('cse_a2', 4), go(['old1', 'old2'], ids(2), {'old2': []})),   # another session uses that file now
+                      (('cse_a2', 5), go(['old1', 'old2'], ids(3, 2), **{cas.SPAWN: {'ccrSessionId': 'cse_a2'}})),   # gets the phone's messages
+                      (('cse_a3', 6), go(['old2'], ids(2, 3), old=ids(2, 3), owner={'a2': A, 'a3': A}))):
+        assert got == [json.loads(link('back', want[0], A, lastSequenceNum=want[1]))], (want, got)
+    for got in (go(['old1', 'old2', 'old3'], ids(1, 2, 3, 4)),   # the newest one is in no file: an older one would be another cloud session
+                go(['old2'], ids(3), {'two': ids(3)}), go(['old2'], ids(3), old=ids(3)), go(['old3'], ids(1)), go([], ids(1)), go(None, ids(1)), go(['old1'], [])):
+        assert got == [], got   # the file ends with an empty line already
+    talk('old2', link('old2', 'cse_a3', A, lastSequenceNum=6), '{"x":"' + 'y' * 3000 + '"}', link('old2', 'cse_b', B))
+    cas.LINK_TAIL = 2000
+    try:
+        assert [r['bridgeSessionId'] for r in go(['old2'], ids(3))] == ['cse_a3'], 'far from the end of the older file'
+    finally:
+        cas.LINK_TAIL = saved_tail
+    talk('back', link('back', 'cse_a1', A), link('back', 'cse_b', B))
+    assert go(['old2'], ids(1, 3))[0]['bridgeSessionId'] == 'cse_a1', 'its own file comes first'
+    talk('back')
+    assert go(['old2'], ids(3)) == [], 'a new conversation that never used Remote Control'
     talk('back', link('back', 'cse_a', A), link('back', 'cse_b', B))
     assert cas.plan_links(proj, fake_plan({'back': ['session_a'], 'two': ['session_a']}), uid(A)) == [(back, link('back', 'cse_a', A).encode())], 'one that was never cleared counts wherever it is listed'
     # other accounts wrote more than one block since: look further back, whatever falls on the border of two blocks
